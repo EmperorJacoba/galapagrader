@@ -81,13 +81,6 @@ OutputMetadata parse_cmd_line_args(int argc, char** argv) {
             case 'n':
                 free(output.name);
                 output.name = buf;
-
-                // replace all spaces with underscores
-                char* current_pos = strchr(output.name, ' ');
-                while (current_pos != NULL) {
-                    *current_pos = '_';
-                    current_pos = strchr(current_pos + 1, ' ');
-                }
                 break;
             case 'b':
                 char* no = "no";
@@ -173,11 +166,12 @@ char* get_dir_name(OutputMetadata* meta) {
     return target_dir;
 }
 
-void try_chdir(char* dir) {
+typedef struct {
+    int exit_code;
+    char* dir_name;
+} ProgramInfo;
 
-}
-
-void run_program(int argc, char** argv, OutputMetadata* meta) {
+ProgramInfo run_program(int target_program_argc, char** argv, OutputMetadata* meta) {
     char* dir_name = get_dir_name(meta);
     if (mkdir(dir_name, 0700)) {
         perror(PROGRAM_HEADER "Could not make test output directory");
@@ -212,13 +206,13 @@ void run_program(int argc, char** argv, OutputMetadata* meta) {
         // This is to get around C programs not outputting their output buffers to pipes in a timely manner.
         // Basically just inserts stdbuf -o0 in front of argv
         // Other languages don't need this apparently?
-        char* new_argv[argc + 3];
+        char* new_argv[target_program_argc + 3];
         if (meta->c_buffer_override == 1) {
             new_argv[0] = "stdbuf";
             new_argv[1] = "-o0";
 
             int i;
-            for (i = 0; i < argc; i++) {
+            for (i = 0; i < target_program_argc; i++) {
                 new_argv[i + 2] = argv[meta->program_arg_start_index + i];
             }
 
@@ -244,7 +238,6 @@ void run_program(int argc, char** argv, OutputMetadata* meta) {
         free_metadata(meta);
         exit(2);
     }
-    free(dir_name);
 
     junction_args thread_args[3];
     int target_fds[3] =        {stdin_pipe[PIPE_WRITE], STDOUT_FILENO, STDERR_FILENO};
@@ -260,16 +253,43 @@ void run_program(int argc, char** argv, OutputMetadata* meta) {
 
     int status;
     waitpid(pid_main_prog, &status, 0);
-    printf("%d\n", WEXITSTATUS(status));
 
+    // cancel because this thread is waiting on stdin which will not have a pipe termination
     pthread_cancel(thread_args[STDIN_FILENO].tid);
-    pthread_join(thread_args[STDIN_FILENO].tid, NULL);
-    pthread_join(thread_args[STDOUT_FILENO].tid, NULL);
-    pthread_join(thread_args[STDERR_FILENO].tid, NULL);
+    for (int i = 0; i < 3; ++i) {
+        pthread_join(thread_args[i].tid, NULL);
+    }
 
     close(stdout_pipe[PIPE_READ]);
     close(stderr_pipe[PIPE_READ]);
     close(stdin_pipe[PIPE_WRITE]);
+
+    ProgramInfo ret;
+    ret.dir_name = dir_name;
+    ret.exit_code = WEXITSTATUS(status);
+
+    char exit_code_buf[3];
+    int exit_code_bytes = snprintf(exit_code_buf, 3, "%d", ret.exit_code);
+
+    int exit_code_fd = open("exit_code", O_WRONLY | O_CREAT, 0700);
+    write(exit_code_fd, exit_code_buf, exit_code_bytes);
+    close(exit_code_fd);
+
+    int command_fd = open("command", O_WRONLY | O_CREAT, 0700);
+    for (int i = meta->program_arg_start_index; i < meta->program_arg_start_index + target_program_argc; i++) {
+        write(command_fd, argv[i], strlen(argv[i]));
+        write(command_fd, " ", 1);
+    }
+    close(command_fd);
+
+    char* name = "name=\"";
+    int options_fd = open("options", O_WRONLY | O_CREAT, 0700);
+    write(options_fd, name, strlen(name));
+    write(options_fd, meta->name, strlen(meta->name));
+    write(options_fd, "\"\n", 2);
+    close(options_fd);
+
+    return ret;
 }
 
 int main(int argc, char** argv) {
@@ -298,7 +318,14 @@ int main(int argc, char** argv) {
                "to disable C pipe buffering (which prevents stdout content from immediately printing to the console).");
     }
 
-    run_program(argc - meta.program_arg_start_index, argv, &meta);
+    ProgramInfo info = run_program(argc - meta.program_arg_start_index, argv, &meta);
+
     free_metadata(&meta);
+    print_program_header();
+    printf("Finished test creation with a captured exit code of %d. Test information saved to %s", info.exit_code, info.dir_name);
+
+    free(info.dir_name);
+    printf("\033[0m");
+    fflush(stdout); // reset colors
 }
 
