@@ -39,6 +39,9 @@ static void update_meta_output_directory(OptionMetadata* meta, char* new_dir) {
 
 void die(OptionMetadata* metadata, int exit_code) {
     free_metadata(metadata);
+    if (exit_code) {
+        fprintf(stderr, PROGRAM_HEADER "Cancelling job...\n");
+    }
     exit(exit_code);
 }
 
@@ -175,31 +178,38 @@ void* thread_fd_junction(void* args) {
     return NULL;
 }
 
-void load_dir_name(OptionMetadata* meta) {
-    const unsigned long directory_name_size =
-        strlen(meta->output_directory) +
-        5 + // test_
-        strlen(meta->test_number) +
-        1 + // _
-        strlen(meta->name)
-        + 1; // terminator
-    char* target_dir = malloc(directory_name_size);
-    char* current_pos = target_dir;
+struct StrBundle {
+    char* str;
+    size_t len;
+};
 
-    char* strs[6] = {
-        meta->output_directory,
-        "test_",
-        meta->test_number,
-        "_",
-        meta->name,
-        "\0"
+void load_dir_name(OptionMetadata* meta) {
+    struct StrBundle strs[5] = {
+        {meta->output_directory, 0},
+        {"test_", 0},
+        {meta->test_number, 0},
+        {"_", 0},
+        {meta->name, 0},
     };
 
-    for (int i = 0; i < 6; i++) {
-        size_t len = strlen(strs[i]);
-        memcpy(current_pos, strs[i], len);
-        current_pos += len;
+    size_t directory_name_size = 1; // null terminator always
+    for (int i = 0; i < 5; ++i) {
+        strs[i].len = strlen(strs[i].str);
+        directory_name_size += strs[i].len;
     }
+
+    char* target_dir = malloc(directory_name_size);
+    if (target_dir == NULL) {
+        perror("malloc");
+        die(meta, -1);
+    }
+    char* current_pos = target_dir;
+
+    for (int i = 0; i < 5; i++) {
+        memcpy(current_pos, strs[i].str, strs[i].len);
+        current_pos += strs[i].len;
+    }
+    *current_pos = '\0';
 
     update_meta_output_directory(meta, target_dir);
 }
@@ -287,14 +297,6 @@ void write_name_to_options(OptionMetadata* ops) {
 }
 
 int run_and_monitor_program(int argc, char** argv, OptionMetadata* ops) {
-    // make output directory FIRST as if this fails there is nowhere to put test results and thus everything
-    // past this point is redundant
-    load_dir_name(ops);
-    if (mkdir(ops->output_directory, 0700)) {
-        perror(PROGRAM_HEADER "Could not make test output directory");
-        die(ops, 2);
-    }
-
     ProgramPipes* pipes = set_up_pipes();
     if (pipes == NULL) {
         perror("pipe");
@@ -356,7 +358,15 @@ int run_and_monitor_program(int argc, char** argv, OptionMetadata* ops) {
 }
 
 int main(int argc, char** argv) {
-    OptionMetadata* meta = parse_cmd_line_args(&argc, &argv);
+    OptionMetadata* ops = parse_cmd_line_args(&argc, &argv);
+
+    // make output directory FIRST as if this fails there is nowhere to put test results and thus everything
+    // past this point is redundant
+    load_dir_name(ops);
+    if (mkdir(ops->output_directory, 0700)) {
+        perror(PROGRAM_HEADER "Could not make test output directory");
+        die(ops, 2);
+    }
 
     print_program_header_w_color();
     printf("Beginning capture job for %s\n", argv[0]);
@@ -374,25 +384,26 @@ int main(int argc, char** argv) {
     }
 
     print_program_header_w_color();
-    if (meta->c_buffer_override) {
+    if (ops->c_buffer_override) {
         printf("Hint: If you're not running a C-compiled program and don't see expected output here, "
-            "run this program with the flag '-b no' to disable C-specific pipe buffering fixes, which can interfere"
-            "with the stdout of programs written in languages other than C.");
+            "run this program with the flag '-b no' to disable C-specific pipe buffering fixes, which can interfere "
+            "with the stdout of programs written in languages other than C.\n");
     }
     else {
         printf("Hint: If you're running a C-compiled program and expecting output here, "
             "run this program with the flag '-b yes' to disable C pipe buffering (which prevents stdout content from "
-            "immediately printing to the console).");
+            "immediately printing to the console).\n");
     }
 
     reset_term_color();
 
-    int exit_code = run_and_monitor_program(argc, argv, meta);
+    int exit_code = run_and_monitor_program(argc, argv, ops);
 
     print_program_header_w_color();
-    printf("Finished test creation with a captured exit code of %d. Test information saved to %s",
-        exit_code, meta->output_directory);
+    printf("Finished test creation with a captured exit code of %d. Test information saved to %s\n",
+        exit_code, ops->output_directory);
+    reset_term_color();
 
-    die(meta, 0);
+    die(ops, 0);
 }
 
