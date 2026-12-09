@@ -81,7 +81,7 @@ OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
     char** argv = *parent_argv;
 
     static struct option options[] = {
-        {"output", required_argument, NULL, 'o'},
+        {"output-dir", required_argument, NULL, 'o'},
         {"test-number", required_argument, NULL, 't'},
         {"name", required_argument, NULL, 'n'},
         {"c-buffer-override", required_argument, NULL, 'b'},
