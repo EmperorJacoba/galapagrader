@@ -135,8 +135,6 @@ OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
         die(ops, 1);
     }
 
-    printf("%s %s %s", ops->test_number, ops->output_directory, ops->name);
-
     // optind = starting point of the real program's args
     // modify main()'s argc/argv so that it's just the program we're capturing output of
     *parent_argv += optind;
@@ -177,17 +175,27 @@ void load_dir_name(OptionMetadata* meta) {
     const unsigned long directory_name_size =
         strlen(meta->output_directory) +
         5 + // test_
-        strlen(meta->name) +
+        strlen(meta->test_number) +
         1 + // _
-        strlen(meta->test_number)
+        strlen(meta->name)
         + 1; // terminator
     char* target_dir = malloc(directory_name_size);
+    char* current_pos = target_dir;
 
-    strcpy(target_dir, meta->output_directory);
-    strcat(target_dir, "test_");
-    strcat(target_dir, meta->test_number);
-    strcat(target_dir, "_");
-    strcat(target_dir, meta->name);
+    char* strs[6] = {
+        meta->output_directory,
+        "test_",
+        meta->test_number,
+        "_",
+        meta->name,
+        "\0"
+    };
+
+    for (int i = 0; i < 6; i++) {
+        size_t len = strlen(strs[i]);
+        memcpy(current_pos, strs[i], len);
+        current_pos += len;
+    }
 
     update_meta_output_directory(meta, target_dir);
 }
