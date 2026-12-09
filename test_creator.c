@@ -19,7 +19,6 @@
 
 typedef struct {
     char c_buffer_override;
-    int program_arg_start_index;
     char* test_number; // char* because input will already be a char, why atoi and then go back when not needed?
     char* output_directory;
     char* name;
@@ -43,8 +42,13 @@ void die(OptionMetadata* metadata, int exit_code) {
     exit(exit_code);
 }
 
-static void print_program_header() {
+static void print_program_header_w_color() {
     printf(COLOR_MAGENTA PROGRAM_HEADER);
+}
+
+static void reset_term_color() {
+    printf("\033[0m");
+    fflush(stdout); // reset colors
 }
 
 OptionMetadata* init_default_options() {
@@ -200,76 +204,125 @@ void load_dir_name(OptionMetadata* meta) {
     update_meta_output_directory(meta, target_dir);
 }
 
-int run_program(int argc, char** argv, OptionMetadata* meta) {
-    load_dir_name(meta);
-
-    if (mkdir(meta->output_directory, 0700)) {
-        perror(PROGRAM_HEADER "Could not make test output directory");
-        die(meta, 2);
-    }
-
+typedef struct {
     int stdout_pipe[2];
     int stderr_pipe[2];
     int stdin_pipe[2];
+} ProgramPipes;
 
-    pipe(stdin_pipe);
-    pipe(stdout_pipe);
-    pipe(stderr_pipe);
+ProgramPipes* set_up_pipes() {
+    ProgramPipes* pipes = malloc(sizeof(ProgramPipes));
+
+    int n_success =
+        pipe(pipes->stdin_pipe) +
+        pipe(pipes->stdout_pipe) +
+        pipe(pipes->stderr_pipe);
+
+    if (n_success != 0) return NULL;
+
+    return pipes;
+}
+
+void child_process(int argc, char** argv, OptionMetadata* ops, ProgramPipes* pipes) {
+    close(pipes->stdin_pipe[PIPE_WRITE]);
+    close(pipes->stdout_pipe[PIPE_READ]);
+    close(pipes->stderr_pipe[PIPE_READ]);
+
+    dup2(pipes->stdin_pipe[PIPE_READ], STDIN_FILENO);
+    close(pipes->stdin_pipe[PIPE_READ]);
+
+    dup2(pipes->stdout_pipe[PIPE_WRITE], STDOUT_FILENO);
+    close(pipes->stdout_pipe[PIPE_WRITE]);
+
+    dup2(pipes->stderr_pipe[PIPE_WRITE], STDERR_FILENO);
+    close(pipes->stderr_pipe[PIPE_WRITE]);
+
+    // This is to get around C programs not outputting their output buffers to pipes in a timely manner.
+    // Basically just inserts stdbuf -o0 in front of argv
+    // Other languages don't need this apparently?
+    char* new_argv[argc + 3];
+    if (ops->c_buffer_override == 1) {
+        new_argv[0] = "stdbuf";
+        new_argv[1] = "-o0";
+
+        int i;
+        for (i = 0; i < argc; i++) {
+            new_argv[i + 2] = argv[i];
+        }
+
+        new_argv[i+2] = NULL;
+        argv = new_argv;
+    }
+
+    execvp(argv[0], argv);
+    perror(PROGRAM_HEADER "execvp (starting subprocess for user program)");
+    exit(-1);
+}
+
+void write_exit_code(int exit_code) {
+    char exit_code_buf[3];
+    int exit_code_bytes = snprintf(exit_code_buf, 3, "%d", exit_code);
+
+    int exit_code_fd = open("exit_code", O_WRONLY | O_CREAT, 0700);
+    write(exit_code_fd, exit_code_buf, exit_code_bytes);
+    close(exit_code_fd);
+}
+
+void write_command(int argc, char** argv) {
+    int command_fd = open("command", O_WRONLY | O_CREAT, 0700);
+    for (int i = 0; i < argc; i++) {
+        write(command_fd, argv[i], strlen(argv[i]));
+        write(command_fd, " ", 1);
+    }
+    close(command_fd);
+}
+
+void write_name_to_options(OptionMetadata* ops) {
+    char* name = "name=\"";
+    int options_fd = open("options", O_WRONLY | O_CREAT, 0700);
+    write(options_fd, name, strlen(name));
+    write(options_fd, ops->name, strlen(ops->name));
+    write(options_fd, "\"\n", 2);
+    close(options_fd);
+}
+
+int run_and_monitor_program(int argc, char** argv, OptionMetadata* ops) {
+    // make output directory FIRST as if this fails there is nowhere to put test results and thus everything
+    // past this point is redundant
+    load_dir_name(ops);
+    if (mkdir(ops->output_directory, 0700)) {
+        perror(PROGRAM_HEADER "Could not make test output directory");
+        die(ops, 2);
+    }
+
+    ProgramPipes* pipes = set_up_pipes();
+    if (pipes == NULL) {
+        perror("pipe");
+        die(ops, -1);
+    }
 
     pid_t pid_main_prog = fork();
-    if (pid_main_prog == 0) {
-        close(stdin_pipe[PIPE_WRITE]);
-        close(stdout_pipe[PIPE_READ]);
-        close(stderr_pipe[PIPE_READ]);
+    if (pid_main_prog == 0)
+        child_process(argc, argv, ops, pipes);
 
-        dup2(stdin_pipe[PIPE_READ], STDIN_FILENO);
-        close(stdin_pipe[PIPE_READ]);
+    close(pipes->stdout_pipe[PIPE_WRITE]);
+    close(pipes->stderr_pipe[PIPE_WRITE]);
+    close(pipes->stdin_pipe[PIPE_READ]);
 
-        dup2(stdout_pipe[PIPE_WRITE], STDOUT_FILENO);
-        close(stdout_pipe[PIPE_WRITE]);
-
-        dup2(stderr_pipe[PIPE_WRITE], STDERR_FILENO);
-        close(stderr_pipe[PIPE_WRITE]);
-
-        // This is to get around C programs not outputting their output buffers to pipes in a timely manner.
-        // Basically just inserts stdbuf -o0 in front of argv
-        // Other languages don't need this apparently?
-        char* new_argv[argc + 3];
-        if (meta->c_buffer_override == 1) {
-            new_argv[0] = "stdbuf";
-            new_argv[1] = "-o0";
-
-            int i;
-            for (i = 0; i < argc; i++) {
-                new_argv[i + 2] = argv[meta->program_arg_start_index + i];
-            }
-
-            new_argv[i+2] = NULL;
-            argv = new_argv;
-        }
-        else {
-            argv = &argv[meta->program_arg_start_index];
-        }
-
-        //execvp(argv[meta->program_arg_start_index], &argv[meta->program_arg_start_index]);
-        execvp(argv[0], argv);
-        perror(PROGRAM_HEADER "execvp (starting subprocess for user program)");
-        exit(-1);
-    }
-    close(stdout_pipe[PIPE_WRITE]);
-    close(stderr_pipe[PIPE_WRITE]);
-    close(stdin_pipe[PIPE_READ]);
-
-    if (chdir(meta->output_directory)) {
+    // doing this after child process so that child does not run in testing dir
+    // (i.e file structure dependencies are ok to use with child process)
+    if (chdir(ops->output_directory)) {
         perror(PROGRAM_HEADER "Could not cd to testing directory");
-        free(meta->output_directory);
-        free_metadata(meta);
+        free(ops->output_directory);
+        free_metadata(ops);
         exit(2);
     }
 
+    // make threads to tee stdin, stdout, stderr
+    // would break this out to own function but the join process is a bit weird
     junction_args thread_args[3];
-    int target_fds[3] =        {stdin_pipe[PIPE_WRITE], STDOUT_FILENO, STDERR_FILENO};
-    int incoming_fds[3] = {STDIN_FILENO, stdout_pipe[PIPE_READ], stderr_pipe[PIPE_READ]};
+    int target_fds[3] =        {pipes->stdin_pipe[PIPE_WRITE], STDOUT_FILENO, STDERR_FILENO};
+    int incoming_fds[3] = {STDIN_FILENO, pipes->stdout_pipe[PIPE_READ], pipes->stderr_pipe[PIPE_READ]};
     static char* file_names[3] =   {"stdin", "stdout", "stderr"};
 
     for (int i = 0; i < 3; ++i) {
@@ -283,75 +336,62 @@ int run_program(int argc, char** argv, OptionMetadata* meta) {
     waitpid(pid_main_prog, &status, 0);
     int exit_code = WEXITSTATUS(status);
 
-    // cancel because this thread is waiting on stdin which will not have a pipe termination
+    // cancel stdin because this thread is waiting on stdin which will not have a pipe termination
+    // also tried to write to stdin myself to avoid cancelling. C does not like that :/
     pthread_cancel(thread_args[STDIN_FILENO].tid);
     for (int i = 0; i < 3; ++i) {
         pthread_join(thread_args[i].tid, NULL);
     }
 
-    close(stdout_pipe[PIPE_READ]);
-    close(stderr_pipe[PIPE_READ]);
-    close(stdin_pipe[PIPE_WRITE]);
+    close(pipes->stdout_pipe[PIPE_READ]);
+    close(pipes->stderr_pipe[PIPE_READ]);
+    close(pipes->stdin_pipe[PIPE_WRITE]);
 
-    char exit_code_buf[3];
-    int exit_code_bytes = snprintf(exit_code_buf, 3, "%d", exit_code);
+    write_exit_code(exit_code);
+    write_command(argc, argv);
+    write_name_to_options(ops);
 
-    int exit_code_fd = open("exit_code", O_WRONLY | O_CREAT, 0700);
-    write(exit_code_fd, exit_code_buf, exit_code_bytes);
-    close(exit_code_fd);
-
-    int command_fd = open("command", O_WRONLY | O_CREAT, 0700);
-    for (int i = meta->program_arg_start_index; i < meta->program_arg_start_index + argc; i++) {
-        write(command_fd, argv[i], strlen(argv[i]));
-        write(command_fd, " ", 1);
-    }
-    close(command_fd);
-
-    char* name = "name=\"";
-    int options_fd = open("options", O_WRONLY | O_CREAT, 0700);
-    write(options_fd, name, strlen(name));
-    write(options_fd, meta->name, strlen(meta->name));
-    write(options_fd, "\"\n", 2);
-    close(options_fd);
-
+    free(pipes);
     return exit_code;
 }
 
 int main(int argc, char** argv) {
     OptionMetadata* meta = parse_cmd_line_args(&argc, &argv);
 
-    print_program_header();
+    print_program_header_w_color();
     printf("Beginning capture job for %s\n", argv[0]);
-    print_program_header();
 
+    print_program_header_w_color();
     if (argc == 1) {
         printf("<No arguments provided>\n");
     }
     else {
         printf("Using arguments [[ ");
-        for (int i = meta->program_arg_start_index + 1; i < argc; ++i) {
+        for (int i = argc + 1; i < argc; ++i) {
             printf("%s ", argv[i]);
         }
         printf("]]\n");
     }
 
-    printf("\033[0m");
-    fflush(stdout); // reset colors
-
-    if (!meta->c_buffer_override) {
-        print_program_header();
-        printf("Hint: If you're running a C-compiled program and expecting output here, run this program with the flag -b"
-               "to disable C pipe buffering (which prevents stdout content from immediately printing to the console).");
+    print_program_header_w_color();
+    if (meta->c_buffer_override) {
+        printf("Hint: If you're not running a C-compiled program and don't see expected output here, "
+            "run this program with the flag '-b no' to disable C-specific pipe buffering fixes, which can interfere"
+            "with the stdout of programs written in languages other than C.");
+    }
+    else {
+        printf("Hint: If you're running a C-compiled program and expecting output here, "
+            "run this program with the flag '-b yes' to disable C pipe buffering (which prevents stdout content from "
+            "immediately printing to the console).");
     }
 
-    int exit_code = run_program(argc - meta->program_arg_start_index, argv, meta);
+    reset_term_color();
 
-    print_program_header();
+    int exit_code = run_and_monitor_program(argc, argv, meta);
+
+    print_program_header_w_color();
     printf("Finished test creation with a captured exit code of %d. Test information saved to %s",
         exit_code, meta->output_directory);
-
-    printf("\033[0m");
-    fflush(stdout); // reset colors
 
     die(meta, 0);
 }
