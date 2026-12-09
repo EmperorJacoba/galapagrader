@@ -12,12 +12,25 @@
 #define COLOR_MAGENTA "\033[0;35m"
 #define RESET_COLOR "\x1b[0m"
 
+#define JUNCTION_BUFFER_SIZE 8192
+
 #define PROGRAM_NAME "galapagrader_test_creator"
 #define PROGRAM_HEADER "[galapagrader_test_creator]==> "
 #define VERSION "1.0"
 
+static void print_program_header_w_color() {
+    printf(COLOR_MAGENTA PROGRAM_HEADER);
+}
+
+static void reset_term_color() {
+    printf("\033[0m");
+    fflush(stdout); // reset colors
+}
+
 #define PIPE_WRITE 1
 #define PIPE_READ 0
+
+#pragma region OptionMetadata
 
 typedef struct {
     char c_buffer_override;
@@ -39,24 +52,7 @@ static void update_meta_output_directory(OptionMetadata* meta, char* new_dir) {
     meta->output_directory = new_dir;
 }
 
-void die(OptionMetadata* metadata, int exit_code) {
-    free_metadata(metadata);
-    if (exit_code) {
-        fprintf(stderr, PROGRAM_HEADER "Cancelling job...\n");
-    }
-    exit(exit_code);
-}
-
-static void print_program_header_w_color() {
-    printf(COLOR_MAGENTA PROGRAM_HEADER);
-}
-
-static void reset_term_color() {
-    printf("\033[0m");
-    fflush(stdout); // reset colors
-}
-
-OptionMetadata* init_default_options() {
+static OptionMetadata* init_default_options() {
     OptionMetadata* output = malloc(sizeof(OptionMetadata));
     output->test_number = malloc(sizeof(char) * 4);
     snprintf(output->test_number, 4, "%d", rand() % 1000);
@@ -68,6 +64,16 @@ OptionMetadata* init_default_options() {
 
     output->c_buffer_override = 1;
     return output;
+}
+
+#pragma endregion
+
+void die(OptionMetadata* metadata, int exit_code) {
+    free_metadata(metadata);
+    if (exit_code) {
+        fprintf(stderr, PROGRAM_HEADER "Cancelling job...\n");
+    }
+    exit(exit_code);
 }
 
 OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
@@ -138,7 +144,7 @@ OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
         }
     }
 
-    // stopping point after args has no program
+    // stopping point after args has no program therefore no run needed
     if (optind >= argc) {
         fprintf(stderr, "No program to run/test specified. "
                         "Please provide a program name following all program arguments, "
@@ -163,21 +169,30 @@ typedef struct {
     pthread_t tid;
 } junction_args;
 
+/*
+ *                               ------ stdwhatever(.txt) (fd1)
+ *                               |
+ * stdwhatever (incoming_fd) -----
+ *                               |
+ *                               ------ child process/spied upon program (fd2)
+ * --------------------------------------
+ * args = junction_args
+ */
 void* thread_fd_junction(void* args) {
     junction_args* pipes = args;
 
-    char buf[1024];
+    char buf[JUNCTION_BUFFER_SIZE];
     ssize_t nbytes;
     while (
         (
-            nbytes = read(pipes->incoming_fd, buf, 1024)
+            nbytes = read(pipes->incoming_fd, buf, JUNCTION_BUFFER_SIZE)
         ) > 0) {
 
         if (write(pipes->fd1, buf, nbytes) != nbytes) {
-            perror("Error when writing to fd");
+            perror("Error when writing to fd1");
         };
         if (write(pipes->fd2, buf, nbytes) != nbytes) {
-            perror("Error when writing to fd");
+            perror("Error when writing to fd2");
         }
     }
 
