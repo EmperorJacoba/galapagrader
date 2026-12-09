@@ -11,8 +11,10 @@
 
 #define COLOR_MAGENTA "\033[0;35m"
 #define RESET_COLOR "\x1b[0m"
+
 #define PROGRAM_NAME "galapagrader_test_creator"
 #define PROGRAM_HEADER "[galapagrader_test_creator]==> "
+#define VERSION "1.0"
 
 #define PIPE_WRITE 1
 #define PIPE_READ 0
@@ -78,6 +80,7 @@ OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
         {"name", required_argument, NULL, 'n'},
         {"c-buffer-override", required_argument, NULL, 'b'},
         {"help", no_argument, NULL, 'h'},
+        {"version", no_argument, NULL, 'v'},
         {0,0,0,0}
     };
 
@@ -85,12 +88,12 @@ OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
 
     while (1) {
         int option_index;
-        int c = getopt_long(argc, argv, "+o:t:n:b:h", options, &option_index);
+        int c = getopt_long(argc, argv, "+o:t:n:b:hv", options, &option_index);
         if (c == -1)
             break;
 
         char* buf = NULL;
-        if (c != 'h') {
+        if (c != 'h' && c != 'v') {
             buf = malloc(sizeof(char) * (strlen(optarg) + 1 /* null term */ ));
             strcpy(buf, optarg);
         }
@@ -118,7 +121,7 @@ OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
             case 'h':
                 printf(
                     COLOR_MAGENTA // color
-                    "Usage: %s [-o|--output <directory] "
+                    "Usage: %s [-v|--version] [-h|--help] [-o|--output <directory] "
                     "[-t|--test-number <int>] [-n|--name \"<name>\"] [-b|-c-buffer-override <yes/no>] "
                     "./program_name [args]",
                     argv[0]
@@ -126,6 +129,9 @@ OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
 
                 die(ops, 0);
                 break;
+            case 'v':
+                // macro city
+                printf(COLOR_MAGENTA PROGRAM_HEADER "version=" VERSION RESET_COLOR "\n");
             default:
                 printf("Unrecognized option %s\n", argv[optind]);
                 break;
