@@ -23,21 +23,48 @@ typedef struct {
     char* test_number; // char* because input will already be a char, why atoi and then go back when not needed?
     char* output_directory;
     char* name;
-} OutputMetadata;
+} OptionMetadata;
 
-static void free_metadata(OutputMetadata* meta) {
+static void free_metadata(OptionMetadata* meta) {
     free(meta->test_number);
     free(meta->output_directory);
     free(meta->name);
+    free(meta);
     // assumes is on stack (no free(meta))
+}
+
+static void update_meta_output_directory(OptionMetadata* meta, char* new_dir) {
+    free(meta->output_directory);
+    meta->output_directory = new_dir;
+}
+
+void die(OptionMetadata* metadata, int exit_code) {
+    free_metadata(metadata);
+    exit(exit_code);
 }
 
 static void print_program_header() {
     printf(COLOR_MAGENTA PROGRAM_HEADER);
 }
 
-OutputMetadata parse_cmd_line_args(int argc, char** argv) {
-    OutputMetadata output;
+OptionMetadata* init_default_options() {
+    OptionMetadata* output = malloc(sizeof(OptionMetadata));
+    output->test_number = malloc(sizeof(char) * 4);
+    snprintf(output->test_number, 4, "%d", rand() % 1000);
+
+    output->output_directory = strdup("./");
+
+    output->name = malloc(sizeof(char) * 13);
+    snprintf(output->name, sizeof(char) * 13, "DefaultName%s", output->test_number);
+
+    output->c_buffer_override = 1;
+    return output;
+}
+
+OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
+    int argc = *parent_argc;
+    char** argv = *parent_argv;
+
     static struct option options[] = {
         {"output", required_argument, NULL, 'o'},
         {"test-number", required_argument, NULL, 't'},
@@ -47,15 +74,7 @@ OutputMetadata parse_cmd_line_args(int argc, char** argv) {
         {0,0,0,0}
     };
 
-    output.test_number = malloc(sizeof(char) * 4);
-    snprintf(output.test_number, 4, "%d", rand() % 1000);
-
-    output.output_directory = strdup("./");
-
-    output.name = malloc(sizeof(char) * 13);
-    snprintf(output.name, sizeof(char) * 13, "DefaultName%s", output.test_number);
-
-    output.c_buffer_override = 1;
+    OptionMetadata* ops = init_default_options();
 
     while (1) {
         int option_index;
@@ -71,21 +90,21 @@ OutputMetadata parse_cmd_line_args(int argc, char** argv) {
 
         switch (c) {
             case 'o':
-                free(output.output_directory);
-                output.output_directory = buf;
+                free(ops->output_directory);
+                ops->output_directory = buf;
                 break;
             case 't':
-                free(output.test_number);
-                output.test_number = buf;
+                free(ops->test_number);
+                ops->test_number = buf;
                 break;
             case 'n':
-                free(output.name);
-                output.name = buf;
+                free(ops->name);
+                ops->name = buf;
                 break;
             case 'b':
                 char* no = "no";
                 if (strcmp(no, buf) == 0) {
-                    output.c_buffer_override = 0;
+                    ops->c_buffer_override = 0;
                 }
                 free(buf);
                 break;
@@ -97,8 +116,8 @@ OutputMetadata parse_cmd_line_args(int argc, char** argv) {
                     "./program_name [args]",
                     argv[0]
                     );
-                free_metadata(&output);
-                exit(0);
+
+                die(ops, 0);
                 break;
             default:
                 printf("Unrecognized option %s\n", argv[optind]);
@@ -106,18 +125,24 @@ OutputMetadata parse_cmd_line_args(int argc, char** argv) {
         }
     }
 
-    output.program_arg_start_index = optind;
-
-    if (output.program_arg_start_index >= argc) {
+    // stopping point after args has no program
+    if (optind >= argc) {
         fprintf(stderr, "No program to run/test specified. "
                         "Please provide a program name following all program arguments, "
                         "or use -h to get help with using this program."
                         );
-        free_metadata(&output);
-        exit(1);
+
+        die(ops, 1);
     }
 
-    return output;
+    printf("%s %s %s", ops->test_number, ops->output_directory, ops->name);
+
+    // optind = starting point of the real program's args
+    // modify main()'s argc/argv so that it's just the program we're capturing output of
+    *parent_argv += optind;
+    *parent_argc = argc - optind;
+
+    return ops;
 }
 
 typedef struct {
@@ -148,7 +173,7 @@ void* thread_fd_junction(void* args) {
     return NULL;
 }
 
-char* get_dir_name(OutputMetadata* meta) {
+void load_dir_name(OptionMetadata* meta) {
     const unsigned long directory_name_size =
         strlen(meta->output_directory) +
         5 + // test_
@@ -163,21 +188,16 @@ char* get_dir_name(OutputMetadata* meta) {
     strcat(target_dir, meta->test_number);
     strcat(target_dir, "_");
     strcat(target_dir, meta->name);
-    return target_dir;
+
+    update_meta_output_directory(meta, target_dir);
 }
 
-typedef struct {
-    int exit_code;
-    char* dir_name;
-} ProgramInfo;
+int run_program(int argc, char** argv, OptionMetadata* meta) {
+    load_dir_name(meta);
 
-ProgramInfo run_program(int target_program_argc, char** argv, OutputMetadata* meta) {
-    char* dir_name = get_dir_name(meta);
-    if (mkdir(dir_name, 0700)) {
+    if (mkdir(meta->output_directory, 0700)) {
         perror(PROGRAM_HEADER "Could not make test output directory");
-        free(dir_name);
-        free_metadata(meta);
-        exit(2);
+        die(meta, 2);
     }
 
     int stdout_pipe[2];
@@ -206,13 +226,13 @@ ProgramInfo run_program(int target_program_argc, char** argv, OutputMetadata* me
         // This is to get around C programs not outputting their output buffers to pipes in a timely manner.
         // Basically just inserts stdbuf -o0 in front of argv
         // Other languages don't need this apparently?
-        char* new_argv[target_program_argc + 3];
+        char* new_argv[argc + 3];
         if (meta->c_buffer_override == 1) {
             new_argv[0] = "stdbuf";
             new_argv[1] = "-o0";
 
             int i;
-            for (i = 0; i < target_program_argc; i++) {
+            for (i = 0; i < argc; i++) {
                 new_argv[i + 2] = argv[meta->program_arg_start_index + i];
             }
 
@@ -232,9 +252,9 @@ ProgramInfo run_program(int target_program_argc, char** argv, OutputMetadata* me
     close(stderr_pipe[PIPE_WRITE]);
     close(stdin_pipe[PIPE_READ]);
 
-    if (chdir(dir_name)) {
+    if (chdir(meta->output_directory)) {
         perror(PROGRAM_HEADER "Could not cd to testing directory");
-        free(dir_name);
+        free(meta->output_directory);
         free_metadata(meta);
         exit(2);
     }
@@ -253,6 +273,7 @@ ProgramInfo run_program(int target_program_argc, char** argv, OutputMetadata* me
 
     int status;
     waitpid(pid_main_prog, &status, 0);
+    int exit_code = WEXITSTATUS(status);
 
     // cancel because this thread is waiting on stdin which will not have a pipe termination
     pthread_cancel(thread_args[STDIN_FILENO].tid);
@@ -264,19 +285,15 @@ ProgramInfo run_program(int target_program_argc, char** argv, OutputMetadata* me
     close(stderr_pipe[PIPE_READ]);
     close(stdin_pipe[PIPE_WRITE]);
 
-    ProgramInfo ret;
-    ret.dir_name = dir_name;
-    ret.exit_code = WEXITSTATUS(status);
-
     char exit_code_buf[3];
-    int exit_code_bytes = snprintf(exit_code_buf, 3, "%d", ret.exit_code);
+    int exit_code_bytes = snprintf(exit_code_buf, 3, "%d", exit_code);
 
     int exit_code_fd = open("exit_code", O_WRONLY | O_CREAT, 0700);
     write(exit_code_fd, exit_code_buf, exit_code_bytes);
     close(exit_code_fd);
 
     int command_fd = open("command", O_WRONLY | O_CREAT, 0700);
-    for (int i = meta->program_arg_start_index; i < meta->program_arg_start_index + target_program_argc; i++) {
+    for (int i = meta->program_arg_start_index; i < meta->program_arg_start_index + argc; i++) {
         write(command_fd, argv[i], strlen(argv[i]));
         write(command_fd, " ", 1);
     }
@@ -289,21 +306,22 @@ ProgramInfo run_program(int target_program_argc, char** argv, OutputMetadata* me
     write(options_fd, "\"\n", 2);
     close(options_fd);
 
-    return ret;
+    return exit_code;
 }
 
 int main(int argc, char** argv) {
-    OutputMetadata meta = parse_cmd_line_args(argc, argv);
+    OptionMetadata* meta = parse_cmd_line_args(&argc, &argv);
 
     print_program_header();
-    printf("Beginning capture job for %s\n", argv[meta.program_arg_start_index]);
+    printf("Beginning capture job for %s\n", argv[0]);
     print_program_header();
-    if (meta.program_arg_start_index <= argc) {
+
+    if (argc == 1) {
         printf("<No arguments provided>\n");
     }
     else {
         printf("Using arguments [[ ");
-        for (int i = meta.program_arg_start_index + 1; i < argc; ++i) {
+        for (int i = meta->program_arg_start_index + 1; i < argc; ++i) {
             printf("%s ", argv[i]);
         }
         printf("]]\n");
@@ -312,20 +330,21 @@ int main(int argc, char** argv) {
     printf("\033[0m");
     fflush(stdout); // reset colors
 
-    if (!meta.c_buffer_override) {
+    if (!meta->c_buffer_override) {
         print_program_header();
         printf("Hint: If you're running a C-compiled program and expecting output here, run this program with the flag -b"
                "to disable C pipe buffering (which prevents stdout content from immediately printing to the console).");
     }
 
-    ProgramInfo info = run_program(argc - meta.program_arg_start_index, argv, &meta);
+    int exit_code = run_program(argc - meta->program_arg_start_index, argv, meta);
 
-    free_metadata(&meta);
     print_program_header();
-    printf("Finished test creation with a captured exit code of %d. Test information saved to %s", info.exit_code, info.dir_name);
+    printf("Finished test creation with a captured exit code of %d. Test information saved to %s",
+        exit_code, meta->output_directory);
 
-    free(info.dir_name);
     printf("\033[0m");
     fflush(stdout); // reset colors
+
+    die(meta, 0);
 }
 
