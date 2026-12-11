@@ -30,16 +30,16 @@ static void reset_term_color() {
 #define PIPE_WRITE 1
 #define PIPE_READ 0
 
-#pragma region OptionMetadata
+#pragma region Options
 
 typedef struct {
     char c_buffer_override;
     char* test_number; // char* because input will already be a char, why atoi and then go back when not needed?
     char* output_directory;
     char* name;
-} OptionMetadata;
+} TestCreationOptions;
 
-static void free_metadata(OptionMetadata* meta) {
+static void free_metadata(TestCreationOptions* meta) {
     free(meta->test_number);
     free(meta->output_directory);
     free(meta->name);
@@ -47,13 +47,13 @@ static void free_metadata(OptionMetadata* meta) {
     // assumes is on stack (no free(meta))
 }
 
-static void update_meta_output_directory(OptionMetadata* meta, char* new_dir) {
+static void update_meta_output_directory(TestCreationOptions* meta, char* new_dir) {
     free(meta->output_directory);
     meta->output_directory = new_dir;
 }
 
-static OptionMetadata* init_default_options() {
-    OptionMetadata* output = malloc(sizeof(OptionMetadata));
+static TestCreationOptions* init_default_options() {
+    TestCreationOptions* output = malloc(sizeof(TestCreationOptions));
     output->test_number = malloc(sizeof(char) * 4);
     snprintf(output->test_number, 4, "%d", rand() % 1000);
 
@@ -68,7 +68,7 @@ static OptionMetadata* init_default_options() {
 
 #pragma endregion
 
-void die(OptionMetadata* metadata, int exit_code) {
+void die(TestCreationOptions* metadata, int exit_code) {
     free_metadata(metadata);
     if (exit_code) {
         fprintf(stderr, PROGRAM_HEADER "Cancelling job...\n");
@@ -76,7 +76,7 @@ void die(OptionMetadata* metadata, int exit_code) {
     exit(exit_code);
 }
 
-OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
+static TestCreationOptions* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
     int argc = *parent_argc;
     char** argv = *parent_argv;
 
@@ -90,7 +90,7 @@ OptionMetadata* parse_cmd_line_args(int* parent_argc, char*** parent_argv) {
         {0,0,0,0}
     };
 
-    OptionMetadata* ops = init_default_options();
+    TestCreationOptions* ops = init_default_options();
 
     while (1) {
         int option_index;
@@ -204,7 +204,7 @@ struct StrBundle {
     size_t len;
 };
 
-void load_dir_name(OptionMetadata* meta) {
+void load_dir_name(TestCreationOptions* meta) {
     struct StrBundle strs[5] = {
         {meta->output_directory, 0},
         {"test_", 0},
@@ -254,7 +254,7 @@ ProgramPipes* set_up_pipes() {
     return pipes;
 }
 
-void child_process(int argc, char** argv, OptionMetadata* ops, ProgramPipes* pipes) {
+void child_process(int argc, char** argv, TestCreationOptions* ops, ProgramPipes* pipes) {
     close(pipes->stdin_pipe[PIPE_WRITE]);
     close(pipes->stdout_pipe[PIPE_READ]);
     close(pipes->stderr_pipe[PIPE_READ]);
@@ -308,7 +308,7 @@ void write_command(int argc, char** argv) {
     close(command_fd);
 }
 
-void write_name_to_options(OptionMetadata* ops) {
+void write_name_to_options(TestCreationOptions* ops) {
     char* name = "name=\"";
     int options_fd = open("options", O_WRONLY | O_CREAT, 0700);
     write(options_fd, name, strlen(name));
@@ -317,7 +317,7 @@ void write_name_to_options(OptionMetadata* ops) {
     close(options_fd);
 }
 
-int run_and_monitor_program(int argc, char** argv, OptionMetadata* ops) {
+int run_and_monitor_program(int argc, char** argv, TestCreationOptions* ops) {
     ProgramPipes* pipes = set_up_pipes();
     if (pipes == NULL) {
         perror("pipe");
@@ -379,7 +379,7 @@ int run_and_monitor_program(int argc, char** argv, OptionMetadata* ops) {
 }
 
 int main(int argc, char** argv) {
-    OptionMetadata* ops = parse_cmd_line_args(&argc, &argv);
+    TestCreationOptions* ops = parse_cmd_line_args(&argc, &argv);
 
     // make output directory FIRST as if this fails there is nowhere to put test results and thus everything
     // past this point is redundant
