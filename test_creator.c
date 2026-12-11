@@ -336,9 +336,7 @@ int run_and_monitor_program(int argc, char** argv, TestCreationOptions* ops) {
     // (i.e file structure dependencies are ok to use with child process)
     if (chdir(ops->output_directory)) {
         perror(PROGRAM_HEADER "Could not cd to testing directory");
-        free(ops->output_directory);
-        free_metadata(ops);
-        exit(2);
+        die(ops, 2);
     }
 
     // make threads to tee stdin, stdout, stderr
