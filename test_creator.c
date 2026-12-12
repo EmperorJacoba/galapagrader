@@ -53,14 +53,16 @@ static void update_meta_output_directory(TestCreationOptions* meta, char* new_di
 }
 
 static TestCreationOptions* init_default_options() {
+    srand(time(NULL));
+
     TestCreationOptions* output = malloc(sizeof(TestCreationOptions));
     output->test_number = malloc(sizeof(char) * 4);
     snprintf(output->test_number, 4, "%d", rand() % 1000);
 
     output->output_directory = strdup("./");
 
-    output->name = malloc(sizeof(char) * 13);
-    snprintf(output->name, sizeof(char) * 13, "DefaultName%s", output->test_number);
+    output->name = malloc(sizeof(char) * 12);
+    snprintf(output->name, sizeof(char) * 12, "DefaultName");
 
     output->c_buffer_override = 1;
     return output;
@@ -129,7 +131,7 @@ static TestCreationOptions* parse_cmd_line_args(int* parent_argc, char*** parent
                     COLOR_MAGENTA // color
                     "Usage: %s [-v|--version] [-h|--help] [-o|--output <directory] "
                     "[-t|--test-number <int>] [-n|--name \"<name>\"] [-b|-c-buffer-override <yes/no>] "
-                    "./program_name [args]",
+                    "./program_name [args]\n" RESET_COLOR,
                     argv[0]
                     );
 
@@ -148,7 +150,7 @@ static TestCreationOptions* parse_cmd_line_args(int* parent_argc, char*** parent
     if (optind >= argc) {
         fprintf(stderr, "No program to run/test specified. "
                         "Please provide a program name following all program arguments, "
-                        "or use -h to get help with using this program."
+                        "or use -h to get help with using this program.\n"
                         );
 
         die(ops, 1);
