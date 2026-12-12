@@ -29,8 +29,9 @@ test_<number>_<name>/
 ├── stderr
 ├── exit_code
 ├── options
+├── extra.sh
 └── test_package/
-|   └── (your files here)
+    └── (your files here)
 ```
 
 All files are plaintext. All files are optional, except for `command`.
@@ -42,21 +43,21 @@ Test numbers will be assigned randomly if a number is not given before `<name>`.
 Note that there is also a `name` field available for `options`; if both are present, the value `name="<name>"` in `options` will be prioritized.
 
 The command will not be run in the test folder itself to prevent students from accessing and modifying the expected outputs.
-All other files in this directory are up to your discretion. All files in `test_package/` will be copied to the testing environment, specified below, only for that specified test.
+All other files in this directory are up to your discretion. All files in `test_package/` will be copied to the testing environment, [specified below](#Test-Environment,-Setup,-Teardown), only for that specified test.
 
-You can either populate this data manually, or use [`test_creator`](#galapagrader_test_creator) to create a test folder from a single run of a program.
+You can either populate this data manually, or use [`galapagrader_test_creator`](#galapagrader_test_creator) to create a test folder from a single run of a program.
 
 ### File  descriptions
 
-| File name   | Purpose                                                                                                                                                                                                                                                                         | Default Behavior                                                                                    |
-|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------|
-| `command`   | The command to test against.                                                                                                                                                                                                                                                    | None. No test will be run if `command.txt` is absent.                                               |
-| `stdin`     | `stdin` for the test. Basically what a user would put into the console in a real environment.                                                                                                                                                                                   | No `stdin` inputs will be given to the process created by `command.txt`.                            |
-| `stdout`    | Expected `stdout` for the test. Basically an expectation of what the program should output to the environment command line.                                                                                                                                                     | Galapagrader will not check the process's `stdout`.                                                 |
-| `stderr`    | Expected `stderr` for the test. Basically an expectation of what the program should output to the standard error output. (`perror()` in C)                                                                                                                                      | Same as `stdout.txt`                                                                                |
-| `exit_code` | Expected exit code of the program. This file is one line, one number. Galapagrader will ignore all data in `exit_code` except for the first data "word" (non-space characters to a space) it reads. If the first character is not a number, the expected exit code will be `0`. | Galapagrader will not check the exit code.                                                          |
-| `options`   | Specify special options/expectations for the program. One line=one option. Available options and format specified below.                                                                                                                                                        | No extra options are provided. Default values for options are provided in the Test Options section. |
-
+| File name   | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Default Behavior                                                                                    |
+|-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------|
+| `command`   | The command to test against.                                                                                                                                                                                                                                                                                                                                                                                                                                     | None. No test will be run if `command.txt` is absent.                                               |
+| `stdin`     | `stdin` for the test. Basically what a user would put into the console in a real environment.                                                                                                                                                                                                                                                                                                                                                                    | No `stdin` inputs will be given to the process created by `command.txt`.                            |
+| `stdout`    | Expected `stdout` for the test. Basically an expectation of what the program should output to the environment command line.                                                                                                                                                                                                                                                                                                                                      | Galapagrader will not check the process's `stdout`.                                                 |
+| `stderr`    | Expected `stderr` for the test. Basically an expectation of what the program should output to the standard error output. (`perror()` in C)                                                                                                                                                                                                                                                                                                                       | Same as `stdout.txt`                                                                                |
+| `exit_code` | Expected exit code of the program. This file is one line, one number. Galapagrader will ignore all data in `exit_code` except for the first data "word" (non-space characters to a space) it reads. If the first character is not a number, the expected exit code will be `0`.                                                                                                                                                                                  | Galapagrader will not check the exit code.                                                          |
+| `options`   | Specify special options/expectations for the program. One line=one option. Available options and format specified below.                                                                                                                                                                                                                                                                                                                                         | No extra options are provided. Default values for options are provided in the Test Options section. |
+| `extra.sh`  | An extra bash script you can write to test extra things post-process run. Galapagrader will fail the test if the exit code of this script is not `0`.<br> An example of how to use this script would be to `diff` the student output file `example.txt` versus one present in the `test_` directory. See `post_copy_files` in `options` below for how to gain access to `example.txt` within the testing `environment/` without giving the student access to it. | No extra script run.                                                                                | 
 ### Test Options for `options.txt`
 
 All time values are measured in milliseconds.
@@ -75,15 +76,16 @@ All time values are measured in milliseconds.
 | `value`                 | How many points is this test worth?                                                                                                                                                                                                                                                                                                                                                                    | `value=20`                                                                                  | See below                                                     |
 | `name`                  | Alternate method to name this test, in case your desired test name is too long for a directory.                                                                                                                                                                                                                                                                                                        | `name="Get calculator output from multiplication."`                                         | `Test #<arbitrary number>`                                    |
 | `group`                 | Defines a distinct group tests this test must be run with. For example, if test `A` and test `B` must be run concurrently, separate from other tests (say `C` and `D`), then you would set their `group` values to the same value and they would be run together, separately. Without `group`, tests `A`, `B`, `C`, and `D` would be run concurrently.                                                 | `group="server2"`                                                                           | No group assigned; will run concurrently with all other tests |
+| `post_copy_files`       | Define a list of files to copy from `test_` to the running test's `environment/` post-test. This is best used with `extra.sh` above to let you test against given files without giving the student access to said files.                                                                                                                                                                               | `post_copy_files="myfile.txt" "yourfile.txt" "myscript.sh" "yourscript.sh"`                 | No files copied post-test.                                    |
 
-Note on how grading is assigned with and without value:
+Note on how grading is assigned with and without `value`:
 
 The maximum sum of the whole test suite score is by default 100 points. 
 If all tests have a defined `value` field, then the maximum sum will be the sum of all defined values. If some tests have
 defined values when others do not, the test is assigned an equal portion of the remaining points (assuming the maximum is 100). 
 If the sum of all defined values is greater than or equal to 100, and there are still tests without points given, then the remaining tests will be given a point value of `10`.  
 
-### Example options.txt
+### Example `options`
 
 ```text
 timeout=7000
@@ -120,33 +122,62 @@ Example:
 | `--version`<br>`-v`           | Print the `galapagrader_test_creator` version number and exit                                                                                                                                                                                                                                                                                        | `-v`                                     |                                        |
 | `--test-number` <br> `-t`     | The test number written in the output directory name                                                                                                                                                                                                                                                                                                 | `-t 3`                                   | Random value between 0 and 999         |
 
-## Test Setup/Teardown, Test Environment
+## Test Environment, Setup, Teardown
 
-All tests will be run inside a separate testing environment directory that you create in `environment/`. This is to prevent students from 
-easily mucking about with the files integral to the autograder structure/operation. This is where your student's files will live
-and also where your build files (like a Makefile) should live. 
+All tests will be run inside a separate testing environment directory that you create in `environment/`. If `environment/`
+does not exist, tests will be run in an empty directory.
+
+All files are optional and all scripts will be run in a template `environment/` directory before being individually
+copied for each test. This is to prevent students from easily mucking about with the files integral to the autograder structure/operation. T
+
+Note that students will have their programs run with an unprivileged student user account instead of `root`
+(which is the default in Gradescope), and that all testing code will run inside `environment/` but exist outside of `environment/`.
+
+### `environment/`
+
+This is where your student's files will be copied to and also where your build files (like a Makefile) should live. 
+After `pretest.sh` (see below), this directory will be duplicated for each individual test so that each test may be
+run concurrently.
 
 ### `pretest.sh`
 
 This is where you should compile/set up your student's files and do any other necessary setup (like install dependencies). 
-This script will be run inside the `environment/` directory.
+This script will be run inside the `/autograder/source` directory 
+(i.e the directory containing the autograder files; `my_test_package/` in the example below, `./`when running outside Gradescope) 
+
+`stdout` and `stderr` of `pretest.sh` will be displayed to the student to notify them of any errors that occurred during test setup.
+
 If this script fails, galapagrader will take note and return total test failure to Gradescope.
 
 ### `posttest.sh`
 
-This is where you should cleanly tear down any necessary setup needed. 
-This script will also be run inside the `environment/` directory.
+This is where you should cleanly tear down anything that is necessary to be torn down. 
+This script will also be run inside the `/autograder/source` directory.
+
+## Testing Flow
+
+1. load student submission into `environment/`
+2. run pretest.sh 
+3. duplicate `environment/` to temporary directories for tests to run inside of 
+4. run tests (signaled with `test_`) inside their own separate `environment/`s 
+5. clean up `environment/` directories 
+6. run posttest.sh 
+7. generate `results.json` for Gradescope
+
 
 ## Running from the command line (not within Gradescope)
 
 If you want to run this locally for testing purposes, you can set the input student code and output results directory as needed.
 
 ```commandline
-./galapagrader --submission-dir /path/to/your/submission/directory --output-dir /path/to/your/results/directory --display-results=yes
+./galapagrader --submission-dir /path/to/your/submission/directory --output-dir /path/to/your/results/directory --display-results
 ```
 
-`submission-dir` is `/autograder/submission` by default. `output-dir` is `/autograder/results` by default.
-`display-results` will cat the output back to you once finished if yes (no by default).
+`--submission-dir|-s` is `/autograder/submission` by default. 
+
+`--result-dir|-o` is `/autograder/results` by default.
+
+`--display-results|-d` will cat the outputted `/result/dir/results.json` back to you once finished if present.
 
 ## Overall grader structure
 
