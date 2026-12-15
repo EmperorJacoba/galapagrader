@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <limits.h>
 #include <pthread.h>
 
 #define VERSION "1.0"
@@ -14,6 +15,16 @@
 #define POSTTEST_NAME "posttest.sh"
 #define ENVIRONMENT_NAME "environment"
 
+#define TEXT_DNE (-1)
+#define NO_GROUP (0)
+#define NO_PTS_ASSIGNED (-1)
+
+typedef enum {
+    OK,
+    NO_COMMAND,
+    BAD_OPTIONS,
+} TestThreadError;
+
 typedef enum {
     YES,
     NO,
@@ -21,37 +32,69 @@ typedef enum {
     PUBLISH
 } Visibility;
 
+typedef enum {
+    INVALID,
+    TIMEOUT,
+    TIME_HIGH,
+    STRICT,
+    VISIBLE,
+    SUCCESS_TEXT,
+    FAILURE_TEXT,
+    DISPLAY_DIFF,
+    DISPLAY_STDOUT,
+    VALUE,
+    NAME,
+    GROUP,
+    POST_COPY,
+} OptionIdentifier;
+
 typedef struct {
-    int timeout;
-    int time_low;
-    int time_high;
-    char strict;
+    // These are stored as positions so that we can read options once but not have to store the actual text in memory
+    // Store as the character directly after the equals sign
     char* success_text;
     char* failure_text;
+    char* name;
+    char* post_copy_files;
+
+    // Scan group name at first, tokenize it once found (might as well be long because sizeof(*) = sizeof(long)
+    union {
+        char* group_name;
+        long group_id;
+    } group;
+
+    // These are small enough to the point that we might as well just keep them when we see them
+    int point_value;
+    int time_high;
+    int timeout;
+    Visibility visible;
+
+    char strict;
     char display_diff;
     char display_stdout;
-    int value;
-    char* name;
-    char exit_code;
 } TestCreationOptions;
 
 typedef struct {
     char* submission_dir;
     char* result_dir;
+    char* tests_dir;
     char display_results;
 } ProgramOptions;
 
 typedef struct {
     TestCreationOptions* creation_options;
+    char* directory;
     pthread_t tid;
     pthread_barrier_t barrier;
 
+    TestThreadError err;
+    long err_info;
     pid_t child_process_id;
 } RunnerThreadPackage;
 
 void free_program_options(ProgramOptions* prog) {
     free(prog->submission_dir);
     free(prog->result_dir);
+    free(prog->tests_dir);
     free(prog);
 }
 
@@ -60,6 +103,7 @@ ProgramOptions* init_default_program_options() {
 
     prog->submission_dir = strdup("/autograder/submission");
     prog->result_dir = strdup("/autograder/results");
+    prog->tests_dir = strdup(".");
     prog->display_results = 0;
 
     return prog;
@@ -68,6 +112,7 @@ ProgramOptions* init_default_program_options() {
 ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
     static struct option options[] = {
         {"submission-dir", required_argument, NULL, 's'},
+        {"tests-dir", required_argument, NULL, 't'},
         {"result-dir", required_argument, NULL, 'o'},
         {"display-results", no_argument, NULL, 'd'},
         {"help", no_argument, NULL, 'h'},
@@ -78,7 +123,7 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
 
     while (1) {
         int option_index;
-        int c = getopt_long(argc, argv, "s:o:dh", options, &option_index);
+        int c = getopt_long(argc, argv, "s:o:t:dh", options, &option_index);
         if (c == -1)
             break;
 
@@ -97,6 +142,10 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
                 free(prog->result_dir);
                 prog->result_dir = buf;
                 break;
+            case 't':
+                free(prog->tests_dir);
+                prog->tests_dir = buf;
+                break;
             case 'd':
                 prog->display_results = 1;
                 break;
@@ -111,6 +160,7 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
                 free_program_options(prog);
                 exit(0);
             default:
+                printf("Unrecognized option: %c\n", c);
                 free_program_options(prog);
                 exit(1);
         }
@@ -197,6 +247,9 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
         // note: if this ever needs to be ported to not linux (ew), this will need to be changed
         // dp->d_type is not supported on all systems for some reason
 
+        char cwd[PATH_MAX];
+        getcwd(cwd, sizeof(cwd));
+
         if (dp->d_type == DT_REG) {
             if (strcmp(dp->d_name, PRETEST_NAME) == 0) {
                 directory_information->pretest_exists = 1;
@@ -216,6 +269,8 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
                 return NULL;
             }
         }
+
+
     }
 
     if (!dir_data->current_dir_pos) {
@@ -238,8 +293,194 @@ void* run_shell_script(void* args) {
     char* target_directory = args;
 }
 
+TestCreationOptions* init_default_creation_options() {
+    TestCreationOptions* ops = malloc(sizeof(TestCreationOptions));
+
+    ops->success_text = ops->failure_text = ops->name = ops->post_copy_files = TEXT_DNE;
+    ops->group.group_id = NO_GROUP;
+
+    ops->point_value = NO_PTS_ASSIGNED;
+    ops->timeout = 20000;
+    ops->time_high = INT_MAX;
+
+    ops->strict = 0;
+    ops->display_diff = 1;
+    ops->display_stdout = 1;
+    ops->visible = YES;
+
+    ops->fd = -1;
+
+    return ops;
+}
+
+struct str_to_token {
+    char* str;
+    OptionIdentifier token;
+};
+
+void set_token_in_struct(TestCreationOptions* ops, OptionIdentifier id, char* str) {
+    switch (id) {
+        case TIMEOUT:
+            // Timeout = 0 is still bad so atoi conversion is not an issue here
+            if ((ops->timeout = atoi(str)) == 0) {
+                printf("Bad timeout value given: '%s'", str);
+                ops->timeout = 20000;
+            }
+            return;
+        case TIME_HIGH:
+            if ((ops->time_high = atoi(str)) == 0) {
+                printf("Bad time_expectation_high given: '%s'", str);
+                ops->time_high = INT_MAX;
+            }
+            return;
+        case STRICT:
+            if (strcmp(str, "yes") == 0) {
+                ops->strict = 1;
+            }
+            return;
+        case VISIBLE:
+            if (strcmp(str, "no") == 0) {
+                ops->visible = NO;
+            }
+            else if (strcmp(str, "after_due_date") == 0) {
+                ops->visible = DUE_DATE;
+            }
+            else if (strcmp(str, "after_published") == 0) {
+                ops->visible = PUBLISH;
+            }
+            return;
+        case SUCCESS_TEXT:
+            free(ops->success_text);
+            ops->success_text = strdup(str);
+            return;
+        case FAILURE_TEXT:
+            free(ops->failure_text);
+            ops->failure_text = strdup(str);
+            return;
+        case DISPLAY_DIFF:
+            if (strcmp(str, "no") == 0) {
+                ops->display_diff = 0;
+            }
+            return;
+        case DISPLAY_STDOUT:
+            if (strcmp(str, "no") == 0) {
+                ops->display_stdout = 0;
+            }
+            return;
+        case VALUE:
+            // Use strtol here because 0 is a distinct possibility however we still need to check for errors
+            char* check;
+            ops->point_value = (int)strtol(str, &check, 0);
+            if (*check != '\0') {
+                printf("Bad point value given: 's'", str);
+            }
+            return;
+        case NAME:
+            free(ops->name);
+            ops->name = strdup(str);
+            return;
+        case GROUP:
+            // No tokens assigned yet, id is 0 aka NULL aka NO_GROUP
+            // If this happens then group has been assigned. Prevent a memory leak with this
+            if (ops->group.group_id != NO_GROUP) {
+                free(ops->group.group_name);
+            }
+            ops->group.group_name = strdup(str);
+            return;
+        case POST_COPY:
+            free(ops->post_copy_files);
+            ops->post_copy_files = strdup(str);
+            return;
+        default:
+            printf("Unrecognized processed token: %d", id);
+    }
+}
+
+OptionIdentifier id_token(char* token) {
+    static struct str_to_token tokens[] = {
+        {"timeout", TIMEOUT},
+        {"time_expectation_high", TIME_HIGH},
+        {"strict", STRICT},
+        {"visible", VISIBLE},
+        {"success_text", SUCCESS_TEXT},
+        {"failure_text", FAILURE_TEXT},
+        {"display_diff", DISPLAY_DIFF},
+        {"display_stdout", DISPLAY_STDOUT},
+        {"value", VALUE},
+        {"group", GROUP},
+        {"post_copy_files", POST_COPY}
+    };
+    const size_t count = sizeof(tokens) / sizeof(tokens[0]);
+
+    for (int i = 0; i < count; i++) {
+        if (strcmp(tokens[i].str, token) == 0) {
+            return tokens[i].token;
+        }
+    }
+    return INVALID;
+}
+
+void parse_test_options(TestCreationOptions* ops, int fd) {
+    // need to read line by line and easiest way to do this was with FILE*
+    FILE* file_buffer = fdopen(fd, "r");
+    char* line_buf = NULL;
+    size_t size = 0;
+    ssize_t nread;
+    long line_number = 1;
+
+    while ((nread = getline(&line_buf, &size, file_buffer)) != -1) {
+        for (int i = 0; i < nread; i++) {
+            if (line_buf[i] != '=') {
+                continue;
+            }
+            // for token parsing, make key null terminated string
+            line_buf[i] = '\0';
+            // quick way to remove newline chars
+            line_buf[strcspn(line_buf, "\r\n")] = '\0';
+
+            OptionIdentifier token = id_token(line_buf);
+
+            if (token == INVALID) {
+                fprintf(stderr,"Unrecognized identifier at line %ld: '%s'\n", line_number, line_buf);
+                break;
+            }
+            set_token_in_struct(ops, token, &line_buf[i+1]);
+
+            break;
+        }
+
+        line_number++;
+    }
+
+    // docs say to free here for getline usage
+    free(line_buf);
+    fclose(file_buffer);
+}
+
 void* runner_thread(void* args) {
     RunnerThreadPackage* pack = args;
+
+    int cmd_fd;
+    if ((cmd_fd = open("command", O_RDONLY) == -1)) {
+        pack->err = NO_COMMAND;
+        pthread_barrier_wait(&pack->barrier);
+        return NULL;
+    }
+
+    TestCreationOptions* ops = pack->creation_options = init_default_creation_options();
+
+    int fd;
+
+    // no options = skip parse options
+    if ((fd = open("options", O_RDONLY)) != -1) {
+        parse_test_options(ops, fd);
+    }
+
+    pthread_barrier_wait(&pack->barrier);
+
+
+
+
 
     // use runuser -u student
 }
@@ -251,23 +492,37 @@ int main(int argc, char** argv) {
 
     char** target_test_directories;
     TestDirectoryInformation directory_information;
-    if ((target_test_directories = get_test_directories(ops->submission_dir, &directory_information)) == NULL) {
+
+    if ((target_test_directories = get_test_directories(ops->tests_dir, &directory_information)) == NULL) {
         free_program_options(ops);
         return 1;
     }
 
     char* tds = target_test_directories[0];
-    RunnerThreadPackage threads[test_dir_count];
+    RunnerThreadPackage threads[directory_information.dir_count];
 
     pthread_barrier_t bar;
-    pthread_barrier_init(&bar, NULL, test_dir_count + 1); // all runner threads + main thread
+    pthread_barrier_init(&bar, NULL, directory_information.dir_count + 1); // all runner threads + main thread
 
-    for (int i = 0; i < test_dir_count; ++i) {
-        threads[i].creation_options = malloc(sizeof(TestCreationOptions));
+    for (int i = 0; i < directory_information.dir_count; ++i) {
         threads[i].barrier = bar;
+        threads[i].directory = target_test_directories[i];
+        threads[i].err = OK;
         pthread_create(&threads[i].tid, NULL, runner_thread, &threads[i]);
     }
 
+    pthread_barrier_wait(&bar);
+
+    for (int i = 0; i < directory_information.dir_count; ++i) {
+        if (threads[i].err == NO_COMMAND) {
+            printf("Warning: test found in directory %s has no file 'command' to run test from. "
+                   "Test has been aborted.\n", threads[i].directory);
+
+            // test is aborted (it returned NULL), so let's clean it
+            pthread_join(threads[i].tid, NULL);
+            threads[i].tid = 0;
+        }
+    }
 
 
 
