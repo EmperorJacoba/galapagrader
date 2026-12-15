@@ -1,0 +1,1 @@
+epidemic: /home/emperor/CSE3100/hw/hw4/epidemic.c:201: main: Assertion `m >= 1 && m <= 100000' failed.
