@@ -23,6 +23,7 @@ typedef enum {
     OK,
     NO_COMMAND,
     BAD_OPTIONS,
+    SYSTEM_ERROR
 } TestThreadError;
 
 typedef enum {
@@ -51,6 +52,8 @@ typedef enum {
 typedef struct {
     // These are stored as positions so that we can read options once but not have to store the actual text in memory
     // Store as the character directly after the equals sign
+    char* test_dir_name;
+
     char* success_text;
     char* failure_text;
     char* name;
@@ -84,7 +87,7 @@ typedef struct {
     TestCreationOptions* creation_options;
     char* directory;
     pthread_t tid;
-    pthread_barrier_t barrier;
+    pthread_barrier_t* barrier;
 
     TestThreadError err;
     long err_info;
@@ -178,37 +181,55 @@ typedef struct {
 
 typedef struct {
     char** found_test_directories;
+    char* parent_directory;
+    size_t parent_directory_len;
     int dir_capacity;
     int current_dir_pos;
 } WorkingDirectoryData;
 
-WorkingDirectoryData* init_dir_data() {
-    // need dynamic array of strings here, 4 is a good starting point imo
-    int starting_dir_capacity = 4;
-    char** directory_buf = malloc(sizeof(char*) * starting_dir_capacity);
-    WorkingDirectoryData* out;
+int init_dir_data(WorkingDirectoryData* out, char* parent_directory) {
+    if (out == NULL) {
+        fprintf(stderr, "Tried to init invalid WorkingDirectoryData*");
+        return 1;
+    }
 
-    // check both mallocs at once here for simplicity
+    // need dynamic array of strings here, 4 is a good starting point imo
+    int const starting_dir_capacity = 4;
+
     if (
-        directory_buf == NULL ||
-        (out = malloc(sizeof(WorkingDirectoryData))) == NULL
+        (out->found_test_directories = malloc(sizeof(char*) * starting_dir_capacity)) == NULL
         )
     {
         perror("malloc");
-        return NULL;
+        return 1;
     }
 
+    out->parent_directory = parent_directory;
+    out->parent_directory_len = strlen(parent_directory);
     out->dir_capacity = starting_dir_capacity;
     out->current_dir_pos = 0;
-    out->found_test_directories = directory_buf;
-    return out;
+
+    return 0;
 }
 
 int check_for_test_directory(char* dir_name, WorkingDirectoryData* dir_data) {
     // find "test_" in directory, which signals test directory
     if (strstr(dir_name, TEST_DIRECTORY_ID) != NULL) {
-        // strdup because origin of dir_name is not guaranteed to be exclusively allocated to us
-        dir_data->found_test_directories[dir_data->current_dir_pos] = strdup(dir_name);
+        size_t dir_name_len = strlen(dir_name);
+
+        // cat parent so that error messages are more descriptive & cds more precise
+        // +2 is for / between parent and null term
+        char* directory_w_parent = malloc(dir_data->parent_directory_len + dir_name_len + 2);
+        if (directory_w_parent == NULL) {
+            perror("malloc");
+            return 1;
+        }
+
+        memcpy(directory_w_parent, dir_data->parent_directory, dir_data->parent_directory_len);
+        directory_w_parent[dir_data->parent_directory_len] = '/';
+        memcpy(directory_w_parent + dir_data->parent_directory_len + 1, dir_name, dir_name_len + 1);
+
+        dir_data->found_test_directories[dir_data->current_dir_pos] = directory_w_parent;
         dir_data->current_dir_pos++;
 
         // simple way to expand dir capacity
@@ -234,7 +255,10 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
 
     struct dirent *dp;
 
-    WorkingDirectoryData* dir_data = init_dir_data();
+    WorkingDirectoryData dir_data;
+    if (init_dir_data(&dir_data, directory)) {
+        return NULL;
+    }
 
     // iterate through directory files to find
     // a) pretest.sh
@@ -264,26 +288,22 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
             if (strcmp(dp->d_name, ENVIRONMENT_NAME) == 0) {
                 directory_information->environment_exists = 1;
             }
-            else if (check_for_test_directory(dp->d_name, dir_data) != 0) {
-                free(dir_data);
+            else if (check_for_test_directory(dp->d_name, &dir_data) != 0) {
                 return NULL;
             }
         }
-
-
     }
 
-    if (!dir_data->current_dir_pos) {
+    if (!dir_data.current_dir_pos) {
         printf("No test directories found. Exiting...\n");
         return NULL;
     }
 
     if (directory_information != NULL) {
-        directory_information->dir_count = dir_data->current_dir_pos;
+        directory_information->dir_count = dir_data.current_dir_pos;
     }
 
-    char** ret = dir_data->found_test_directories;
-    free(dir_data);
+    char** ret = dir_data.found_test_directories;
 
     return ret;
 }
@@ -293,10 +313,13 @@ void* run_shell_script(void* args) {
     char* target_directory = args;
 }
 
-TestCreationOptions* init_default_creation_options() {
-    TestCreationOptions* ops = malloc(sizeof(TestCreationOptions));
-
-    ops->success_text = ops->failure_text = ops->name = ops->post_copy_files = TEXT_DNE;
+void init_default_creation_options(TestCreationOptions* ops, char* test_dir_name) {
+    if (ops == NULL) {
+        fprintf(stderr,"Invalid pointer given to initialize default TestCreationOptions.");
+        return;
+    }
+    ops->test_dir_name = test_dir_name;
+    ops->success_text = ops->failure_text = ops->name = ops->post_copy_files = NULL;
     ops->group.group_id = NO_GROUP;
 
     ops->point_value = NO_PTS_ASSIGNED;
@@ -307,10 +330,6 @@ TestCreationOptions* init_default_creation_options() {
     ops->display_diff = 1;
     ops->display_stdout = 1;
     ops->visible = YES;
-
-    ops->fd = -1;
-
-    return ops;
 }
 
 struct str_to_token {
@@ -408,6 +427,7 @@ OptionIdentifier id_token(char* token) {
         {"display_stdout", DISPLAY_STDOUT},
         {"value", VALUE},
         {"group", GROUP},
+        {"name", NAME},
         {"post_copy_files", POST_COPY}
     };
     const size_t count = sizeof(tokens) / sizeof(tokens[0]);
@@ -441,7 +461,7 @@ void parse_test_options(TestCreationOptions* ops, int fd) {
             OptionIdentifier token = id_token(line_buf);
 
             if (token == INVALID) {
-                fprintf(stderr,"Unrecognized identifier at line %ld: '%s'\n", line_number, line_buf);
+                fprintf(stderr,"Unrecognized identifier at line %ld of %s: '%s'\n", line_number, ops->test_dir_name, line_buf);
                 break;
             }
             set_token_in_struct(ops, token, &line_buf[i+1]);
@@ -457,26 +477,45 @@ void parse_test_options(TestCreationOptions* ops, int fd) {
     fclose(file_buffer);
 }
 
+// Assumes sizeof(pathbuf) = PATH_MAX.
+// If the path max length is ever an issue that is NOT my fault. name your directories more efficiently next time :p
+void cat_path_into_buffer(char* pathbuf, char* directory, char* file) {
+    snprintf(pathbuf, PATH_MAX, "%s/%s", directory, file);
+}
+
 void* runner_thread(void* args) {
     RunnerThreadPackage* pack = args;
 
-    int cmd_fd;
-    if ((cmd_fd = open("command", O_RDONLY) == -1)) {
+    char pathbuf[PATH_MAX];
+    cat_path_into_buffer(pathbuf, pack->directory, "command");
+
+    // check command first as we really shouldn't waste time on a test if nothing is there
+    int command_fd;
+    if ((command_fd = open(pathbuf, O_RDONLY) == -1)) {
         pack->err = NO_COMMAND;
-        pthread_barrier_wait(&pack->barrier);
+        pthread_barrier_wait(pack->barrier);
         return NULL;
     }
 
-    TestCreationOptions* ops = pack->creation_options = init_default_creation_options();
-
-    int fd;
-
-    // no options = skip parse options
-    if ((fd = open("options", O_RDONLY)) != -1) {
-        parse_test_options(ops, fd);
+    TestCreationOptions* ops = malloc(sizeof(TestCreationOptions));
+    if (ops == NULL) {
+        perror("malloc");
+        pack->err = SYSTEM_ERROR;
+        return NULL;
     }
 
-    pthread_barrier_wait(&pack->barrier);
+    init_default_creation_options(ops, pack->directory);
+    pack->creation_options = ops;
+
+    int options_fd;
+    cat_path_into_buffer(pathbuf, pack->directory, "options");
+
+    // no options = skip parse options
+    if ((options_fd = open(pathbuf, O_RDONLY)) != -1) {
+        parse_test_options(ops, options_fd);
+    }
+
+    pthread_barrier_wait(pack->barrier);
 
 
 
@@ -498,21 +537,25 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    char* tds = target_test_directories[0];
     RunnerThreadPackage threads[directory_information.dir_count];
 
     pthread_barrier_t bar;
-    pthread_barrier_init(&bar, NULL, directory_information.dir_count + 1); // all runner threads + main thread
+    if (pthread_barrier_init(&bar, NULL, directory_information.dir_count + 1)) {
+        perror("Error initializing thread barrier");
+        return 1;
+    } // all runner threads + main thread
 
     for (int i = 0; i < directory_information.dir_count; ++i) {
-        threads[i].barrier = bar;
+        threads[i].barrier = &bar;
         threads[i].directory = target_test_directories[i];
         threads[i].err = OK;
         pthread_create(&threads[i].tid, NULL, runner_thread, &threads[i]);
     }
 
+    printf("Before barrier\n");
     pthread_barrier_wait(&bar);
 
+    printf("After barrier\n");
     for (int i = 0; i < directory_information.dir_count; ++i) {
         if (threads[i].err == NO_COMMAND) {
             printf("Warning: test found in directory %s has no file 'command' to run test from. "
