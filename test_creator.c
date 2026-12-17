@@ -9,6 +9,8 @@
 #include <pthread.h>
 #include <sys/wait.h>
 
+#include "pipe_package.h"
+
 #define COLOR_MAGENTA "\033[0;35m"
 #define RESET_COLOR "\x1b[0m"
 
@@ -26,9 +28,6 @@ static void reset_term_color() {
     printf("\033[0m");
     fflush(stdout); // reset colors
 }
-
-#define PIPE_WRITE 1
-#define PIPE_READ 0
 
 #pragma region Options
 
@@ -237,38 +236,20 @@ void load_dir_name(TestCreationOptions* meta) {
     update_meta_output_directory(meta, target_dir);
 }
 
-typedef struct {
-    int stdout_pipe[2];
-    int stderr_pipe[2];
-    int stdin_pipe[2];
-} ProgramPipes;
+void child_process(int argc, char** argv, TestCreationOptions* ops, PipePackage* pipes) {
+    if (pipe_close_parent_controlled_fds(pipes) == -1) {
+        perror(PROGRAM_HEADER "Error when closing pipes (parent-controlled in subprocess)");
+    }
 
-ProgramPipes* set_up_pipes() {
-    ProgramPipes* pipes = malloc(sizeof(ProgramPipes));
+    // if no redirection then what's the point?
+    if (pipe_replace_stdfds(pipes) == -1) {
+        perror(PROGRAM_HEADER "Fatal error when attempting to redirect child output");
+        return;
+    }
 
-    int n_success =
-        pipe(pipes->stdin_pipe) +
-        pipe(pipes->stdout_pipe) +
-        pipe(pipes->stderr_pipe);
-
-    if (n_success != 0) return NULL;
-
-    return pipes;
-}
-
-void child_process(int argc, char** argv, TestCreationOptions* ops, ProgramPipes* pipes) {
-    close(pipes->stdin_pipe[PIPE_WRITE]);
-    close(pipes->stdout_pipe[PIPE_READ]);
-    close(pipes->stderr_pipe[PIPE_READ]);
-
-    dup2(pipes->stdin_pipe[PIPE_READ], STDIN_FILENO);
-    close(pipes->stdin_pipe[PIPE_READ]);
-
-    dup2(pipes->stdout_pipe[PIPE_WRITE], STDOUT_FILENO);
-    close(pipes->stdout_pipe[PIPE_WRITE]);
-
-    dup2(pipes->stderr_pipe[PIPE_WRITE], STDERR_FILENO);
-    close(pipes->stderr_pipe[PIPE_WRITE]);
+    if (pipe_close_child_controlled_fds(pipes) == -1) {
+        perror(PROGRAM_HEADER "Error when closing pipes (child-controlled in subprocess)");
+    }
 
     // This is to get around C programs not outputting their output buffers to pipes in a timely manner.
     // Basically just inserts stdbuf -o0 in front of argv
@@ -320,19 +301,20 @@ void write_name_to_options(TestCreationOptions* ops) {
 }
 
 int run_and_monitor_program(int argc, char** argv, TestCreationOptions* ops) {
-    ProgramPipes* pipes = set_up_pipes();
-    if (pipes == NULL) {
-        perror("pipe");
+    PipePackage pipes;
+
+    if (pipe_package_init(&pipes)) {
+        perror("pipe package init");
         die(ops, -1);
     }
 
     pid_t pid_main_prog = fork();
     if (pid_main_prog == 0)
-        child_process(argc, argv, ops, pipes);
+        child_process(argc, argv, ops, &pipes);
 
-    close(pipes->stdout_pipe[PIPE_WRITE]);
-    close(pipes->stderr_pipe[PIPE_WRITE]);
-    close(pipes->stdin_pipe[PIPE_READ]);
+    if (pipe_close_child_controlled_fds(&pipes) == -1) {
+        perror(PROGRAM_HEADER "Error when closing child end pipes in parent");
+    }
 
     // doing this after child process so that child does not run in testing dir
     // (i.e file structure dependencies are ok to use with child process)
@@ -342,16 +324,28 @@ int run_and_monitor_program(int argc, char** argv, TestCreationOptions* ops) {
     }
 
     // make threads to tee stdin, stdout, stderr
-    // would break this out to own function but the join process is a bit weird
-    junction_args thread_args[3];
-    int target_fds[3] =        {pipes->stdin_pipe[PIPE_WRITE], STDOUT_FILENO, STDERR_FILENO};
-    int incoming_fds[3] = {STDIN_FILENO, pipes->stdout_pipe[PIPE_READ], pipes->stderr_pipe[PIPE_READ]};
-    static char* file_names[3] =   {"stdin", "stdout", "stderr"};
+    junction_args thread_args[3] = {
+        {
+            .incoming_fd = STDIN_FILENO,
+            .fd1 = pipes.stdin_pipe[PIPE_WRITE],
+            .fd2 = open("stdin", O_WRONLY | O_CREAT, 0700),
+            .tid = -1
+        },
+        {
+            .incoming_fd = pipes.stdout_pipe[PIPE_READ],
+            .fd1 = STDOUT_FILENO,
+            .fd2 = open("stdout", O_WRONLY | O_CREAT, 0700),
+            .tid = -1
+        },
+        {
+            .incoming_fd = pipes.stderr_pipe[PIPE_READ],
+            .fd1 = STDERR_FILENO,
+            .fd2 = open("stderr", O_WRONLY | O_CREAT, 0700),
+            .tid = -1
+        }
+    };
 
     for (int i = 0; i < 3; ++i) {
-        thread_args[i].incoming_fd = incoming_fds[i]; // stdin/stdout/stderr is same number
-        thread_args[i].fd1 = target_fds[i];
-        thread_args[i].fd2 = open(file_names[i], O_WRONLY | O_CREAT, 0700);
         pthread_create(&thread_args[i].tid, NULL, thread_fd_junction, &thread_args[i]);
     }
 
@@ -366,15 +360,12 @@ int run_and_monitor_program(int argc, char** argv, TestCreationOptions* ops) {
         pthread_join(thread_args[i].tid, NULL);
     }
 
-    close(pipes->stdout_pipe[PIPE_READ]);
-    close(pipes->stderr_pipe[PIPE_READ]);
-    close(pipes->stdin_pipe[PIPE_WRITE]);
+    pipe_close_parent_controlled_fds(&pipes);
 
     write_exit_code(exit_code);
     write_command(argc, argv);
     write_name_to_options(ops);
 
-    free(pipes);
     return exit_code;
 }
 
@@ -398,7 +389,7 @@ int main(int argc, char** argv) {
     }
     else {
         printf("Using arguments [[ ");
-        for (int i = argc + 1; i < argc; ++i) {
+        for (int i = 1; i < argc; ++i) {
             printf("%s ", argv[i]);
         }
         printf("]]\n");
