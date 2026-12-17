@@ -86,8 +86,13 @@ typedef struct {
 typedef struct {
     TestCreationOptions* creation_options;
     char* directory;
+
+    // barrier to sync options -> test start transitionary period (need to know group ids to coordinate execution)
+    // mutex and cond to sync test runs -> need to only allow certain groups to run at certain times for the "group" feature
     pthread_t tid;
     pthread_barrier_t* barrier;
+    pthread_mutex_t* tester_mutex;
+    pthread_cond_t* tester_cond;
 
     TestThreadError err;
     long err_info;
@@ -524,6 +529,13 @@ void* runner_thread(void* args) {
     // use runuser -u student
 }
 
+void free_char_doubleptr(char*** ptr, int len) {
+    for (int i = 0; i < len; ++i) {
+        free(ptr[i]);
+    }
+    free(*ptr);
+}
+
 int main(int argc, char** argv) {
     ProgramOptions* ops = parse_cmd_line_args(argc, argv);
 
@@ -540,10 +552,24 @@ int main(int argc, char** argv) {
     RunnerThreadPackage threads[directory_information.dir_count];
 
     pthread_barrier_t bar;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+
+    // all runner threads + main thread
     if (pthread_barrier_init(&bar, NULL, directory_information.dir_count + 1)) {
         perror("Error initializing thread barrier");
         return 1;
-    } // all runner threads + main thread
+    }
+
+    if (pthread_mutex_init(&mutex, NULL)) {
+        perror("Error initializing thread mutex");
+        return 1;
+    }
+
+    if (pthread_cond_init(&cond, NULL)) {
+        perror("Error initializing thread condition");
+        return 1;
+    }
 
     for (int i = 0; i < directory_information.dir_count; ++i) {
         threads[i].barrier = &bar;
@@ -567,10 +593,6 @@ int main(int argc, char** argv) {
         }
     }
 
-
-
-
-
-    free(target_test_directories);
+    free_char_doubleptr(&target_test_directories, directory_information.dir_count);
     free_program_options(ops);
 }
