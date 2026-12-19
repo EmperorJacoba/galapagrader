@@ -10,11 +10,10 @@
 #include <sys/wait.h>
 
 #include "pipe_package.h"
+#include "junction.h"
 
 #define COLOR_MAGENTA "\033[0;35m"
 #define RESET_COLOR "\x1b[0m"
-
-#define JUNCTION_BUFFER_SIZE 8192
 
 #define PROGRAM_NAME "galapagrader_test_creator"
 #define PROGRAM_HEADER "[galapagrader_test_creator]==> "
@@ -161,43 +160,6 @@ static TestCreationOptions* parse_cmd_line_args(int* parent_argc, char*** parent
     *parent_argc = argc - optind;
 
     return ops;
-}
-
-typedef struct {
-    int incoming_fd;
-    int fd1;
-    int fd2;
-    pthread_t tid;
-} junction_args;
-
-/*
- *                               ------ stdwhatever(.txt) (fd1)
- *                               |
- * stdwhatever (incoming_fd) -----
- *                               |
- *                               ------ child process/spied upon program (fd2)
- * --------------------------------------
- * args = junction_args
- */
-void* thread_fd_junction(void* args) {
-    junction_args* pipes = args;
-
-    char buf[JUNCTION_BUFFER_SIZE];
-    ssize_t nbytes;
-    while (
-        (
-            nbytes = read(pipes->incoming_fd, buf, JUNCTION_BUFFER_SIZE)
-        ) > 0) {
-
-        if (write(pipes->fd1, buf, nbytes) != nbytes) {
-            perror("Error when writing to fd1");
-        };
-        if (write(pipes->fd2, buf, nbytes) != nbytes) {
-            perror("Error when writing to fd2");
-        }
-    }
-
-    return NULL;
 }
 
 struct StrBundle {

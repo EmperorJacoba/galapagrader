@@ -3,7 +3,9 @@ project(galapagrader C)
 
 set(CMAKE_C_STANDARD 99)
 
-add_executable(galapagrader galapagrader.c)
+add_executable(galapagrader galapagrader.c
+        junction.c
+        junction.h)
 add_executable(galapagrader_test_creator
         pipe_package.h
         pipe_package.c
