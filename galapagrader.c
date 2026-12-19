@@ -709,6 +709,7 @@ void* runner_thread(void* args) {
         copy_directory("test_package/", pathbuf);
     }
 
+    // note that this only copies THIS thread and not all the other ones running (thank god...)
     pid_t child_id = fork();
 
     if (child_id == 0) {
@@ -966,6 +967,12 @@ int main(int argc, char** argv) {
     for (int i = 0; i < group_count; ++i) {
         // this accounts for already cleaned up threads
         cleanup_runner_thread(&threads[i]);
+    }
+
+    if (test_dir_info.posttest_exists) {
+        if (run_bash_script("posttest.sh") != SH_OK) {
+            fprintf(stderr, "Running of posttest.sh failed.");
+        }
     }
 
     // yes gotos are bad but are okay for cleanup stuff like this from what i've read
