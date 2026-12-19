@@ -147,7 +147,8 @@ This script will be run inside the `/autograder/source` directory
 
 `stdout` and `stderr` of `pretest.sh` will be displayed to the student to notify them of any errors that occurred during test setup.
 
-If this script fails, galapagrader will take note and return total test failure to Gradescope.
+If this script fails (i.e. does not return 0), galapagrader will take note, make an early exit (run no tests), and return total test failure to Gradescope.
+If the script fails due to a system issue, galapagrader will exit with a code of 29.
 
 ### `posttest.sh`
 

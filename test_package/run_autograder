@@ -1,1 +1,6 @@
 #!/usr/bin/env bash
+
+# in case user forgot to do this themselvess
+chmod +x *.sh
+
+./galapagrader
