@@ -127,11 +127,10 @@ Example:
 All tests will be run inside a separate testing environment directory that you create in `environment/`. If `environment/`
 does not exist, tests will be run in an empty directory.
 
-All files are optional and all scripts will be run in a template `environment/` directory before being individually
-copied for each test. This is to prevent students from easily mucking about with the files integral to the autograder structure/operation. T
+All files in this section are optional. This is to prevent students from easily mucking about with the files integral to the autograder structure/operation.
 
 Note that students will have their programs run with an unprivileged student user account instead of `root`
-(which is the default in Gradescope), and that all testing code will run inside `environment/` but exist outside of `environment/`.
+(which is the default in Gradescope), and that all testing code will run inside `environment/`, but exist outside of `environment/`.
 
 ### `environment/`
 
@@ -142,15 +141,16 @@ run concurrently.
 ### `pretest.sh`
 
 This is where you should compile/set up your student's files and do any other necessary setup (like install dependencies).
-You should check for required files here to notify your students if there are files missing with this script.
 This script will be run inside the `/autograder/source` directory 
-(i.e the directory containing the autograder files; `my_test_package/` in the example below, `--submission-dir` when running outside Gradescope) 
+(i.e the directory containing the autograder files; `my_test_package/` in the example below, `--submission-dir` when running outside Gradescope). 
+This script will be run with a template `environment/` directory before being individually copied for each test.
 
 `stdout` and `stderr` of `pretest.sh` will be displayed to the student to notify them of any errors that occurred during test setup.
 
 If this script fails (i.e. does not return 0), galapagrader will take note, make an early exit (run no tests), and return total test failure to Gradescope.
 If the script fails due to a system issue, galapagrader will exit with a code of 29.
 
+You should check for required files here to notify your students if there are files missing with this script.
 
 ### `posttest.sh`
 
