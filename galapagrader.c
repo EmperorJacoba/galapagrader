@@ -22,7 +22,7 @@
 
 #define TEXT_DNE (-1)
 #define NO_PTS_ASSIGNED (-1)
-#define DEFAULT_GROUP_ID (-1)
+#define DEFAULT_GROUP_ID (0)
 
 char* get_last_child_dir_name(char* dir) {
     // want to get dir name for unique environment names as this is guaranteed to be unique
@@ -37,6 +37,7 @@ char* get_last_child_dir_name(char* dir) {
     return NULL;
 }
 
+// src with trailing slash is required because the source file is interpolated as "%s*" which should expand to "the/directory/*"
 int copy_directory(char* src_with_trailing_slash, char* dest) {
     // on a time crunch & the code i have found for natively copying a directory is insanely long & resource intensive
     // thus use unix default cp command
@@ -121,7 +122,7 @@ int init_default_test_options(LoadedTestOptions* ops, char* test_dir_name) {
     char dig_found = 0;
     int digit_start = 0;
     while (folder_name[digit_start] != '\0') {
-        if (isdigit(test_dir_name[digit_start])) {
+        if (isdigit(folder_name[digit_start])) {
             dig_found = 1;
             break;
         }
@@ -135,17 +136,15 @@ int init_default_test_options(LoadedTestOptions* ops, char* test_dir_name) {
 
     // Anything passed in here is guaranteed to have `test_` as the starting 5 chars.
     // So start here in order to parse the test number.
-    char* start_ptr = ops->test_dir_name + digit_start;
+    char* start_ptr = folder_name + digit_start;
     char* end_ptr = NULL;
     ops->test_number = strtol(start_ptr, &end_ptr, 10);
 
     if (start_ptr == end_ptr) {
-        printf("%s, %s, %ld\n", start_ptr, ops->test_dir_name, ops->test_number);
         fprintf(stderr, "Directory %s is missing required test number. (no nums found)\n", test_dir_name);
         return 1;
     }
 
-    printf("%ld, %s\n", ops->test_number, ops->test_dir_name);
 
 
     ops->point_value = NO_PTS_ASSIGNED;
@@ -212,8 +211,11 @@ void free_program_options(ProgramOptions* prog) {
 ProgramOptions* init_default_program_options() {
     ProgramOptions* prog = malloc(sizeof(ProgramOptions));
 
+    // strs are duped here instead of static so that if the same arg is passed in/processed twice
+    // there will be a valid ptr to free
     prog->submission_dir = strdup("/autograder/submission");
     prog->result_dir = strdup("/autograder/results");
+    prog->env_dir = strdup("/galapagrader/environments/");
     prog->tests_dir = strdup(".");
     prog->display_results = 0;
 
@@ -371,6 +373,7 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
     DIR* dir = opendir(directory);
     if (dir == NULL) {
         perror("Could not open target directory (opendir)");
+        // can just return here b/c no cleanup needed (nothing happened and the program will abort soon anyway)
         return NULL;
     }
 
@@ -378,7 +381,9 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
 
     WorkingDirectoryData dir_data;
     if (init_dir_data(&dir_data, directory)) {
-        return NULL;
+        // mem error = no free needed
+        dir_data.found_test_directories = NULL;
+        goto td_cleanup;
     }
 
     // iterate through directory files to find
@@ -387,7 +392,7 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
     // c) environment/
     // d) all directories with the name test_*.
     // these are all checked for here to avoid reiterating over the test package. we're already here, might as well
-    // check for all of it!
+    // cache our findings!
     while ((dp = readdir(dir)) != NULL) {
         // note: if this ever needs to be ported to not linux (ew), this will need to be changed
         // dp->d_type is not supported on all systems for some reason
@@ -410,25 +415,28 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
                 directory_information->environment_exists = 1;
             }
             else if (check_for_test_directory(dp->d_name, &dir_data) != 0) {
-                return NULL;
+                free(dir_data.found_test_directories);
+                dir_data.found_test_directories = NULL;
+                goto td_cleanup;
             }
         }
     }
 
     if (!dir_data.current_dir_pos) {
         printf("No test directories found. Exiting...\n");
-        return NULL;
+        free(dir_data.found_test_directories);
+        dir_data.found_test_directories = NULL;
+        goto td_cleanup;
     }
 
     if (directory_information != NULL) {
         directory_information->dir_count = dir_data.current_dir_pos;
     }
 
-    char** ret = dir_data.found_test_directories;
+    td_cleanup:
 
-    // yes you do have to free this
-    free(dir);
-    return ret;
+    closedir(dir);
+    return dir_data.found_test_directories;
 }
 
 struct str_to_token {
@@ -636,7 +644,7 @@ void* runner_thread(void* args) {
     }
 
     // get command content now so that we can weed out problems parsing command now
-    char* command_txt;
+    char* command_txt = NULL;
 
     // using fopen because line buffering is more convenient here
     size_t size = 0;
@@ -680,9 +688,12 @@ void* runner_thread(void* args) {
     // we need to make sure the main thread has directed us to run our tests
     do {
         pthread_cond_wait(pack->tester_cond, pack->tester_mutex);
+
     } while (*(pack->target_running_group) != ops->group.group_id);
 
     pthread_mutex_unlock(pack->tester_mutex);
+
+
 
     PipePackage pipes;
 
@@ -710,6 +721,8 @@ void* runner_thread(void* args) {
         copy_directory("test_package/", pathbuf);
     }
 
+
+
     // note that this only copies THIS thread and not all the other ones running (thank god...)
     pid_t child_id = fork();
 
@@ -728,10 +741,11 @@ void* runner_thread(void* args) {
 
 
 
-
     // use runuser -u student
 
+
     pthread_barrier_wait(pack->barrier);
+
 
     return NULL;
 }
@@ -739,6 +753,7 @@ void* runner_thread(void* args) {
 void cleanup_runner_thread(RunnerThreadPackage* thread_package) {
     // must free here from the main thread to avoid race condition
     if (thread_package->reaped == 1) return;
+
 
     if (thread_package->options != NULL) free_test_options(thread_package->options);
     free(thread_package->options);
@@ -755,7 +770,7 @@ void free_char_doubleptr(char** ptr, int len) {
 }
 
 void free_gni_strs(GroupNameInfo* gni, int len) {
-    for (int i = 0; i < len; ++i) {
+    for (int i = DEFAULT_GROUP_ID + 1; i < len; ++i) {
         free(gni[i].group_name);
     }
 }
@@ -801,14 +816,14 @@ int main(int argc, char** argv) {
     // all ptr nonsense is initted here to make cleanup on error easier
     // also means many stackable things are on heap. oh well
     GroupNameInfo* thread_test_groups = NULL;
-    int group_count = 0;
+    int group_count = 1; // default group exists
 
     RunnerThreadPackage* threads = NULL;
 
     char** target_test_directories;
     TestDirectoryInformation test_dir_info;
 
-
+    int num_tests = 0;
 
     // --- get all tests, exit early if no tests found
 
@@ -816,6 +831,8 @@ int main(int argc, char** argv) {
         exit_status = 1;
         goto main_cleanup;
     }
+
+    num_tests = test_dir_info.dir_count;
 
     // --- make environment/, copy student code to it
 
@@ -846,14 +863,14 @@ int main(int argc, char** argv) {
 
     // --- set up testing threads
 
-    threads = malloc(sizeof(RunnerThreadPackage) * test_dir_info.dir_count);
+    threads = malloc(sizeof(RunnerThreadPackage) * num_tests);
 
     pthread_barrier_t bar;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
 
                                                // all runner threads           + main thread
-    if (pthread_barrier_init(&bar, NULL, test_dir_info.dir_count + 1)) {
+    if (pthread_barrier_init(&bar, NULL, num_tests + 1)) {
         perror("Error initializing thread barrier");
         exit_status = 1;
         goto main_cleanup;
@@ -882,7 +899,10 @@ int main(int argc, char** argv) {
         threads[i].err = OK;
         threads[i].target_running_group = &working_group;
         threads[i].envs_parent_directory = ops->env_dir;
-        threads[i].options = malloc(sizeof(LoadedTestOptions));
+        // calloc b/c there may be an early return that causes the main thread to try to free garbage ptrs
+        // options is initted here because the main thread must free it post-thread. it must persist past the end of
+        // a thread's life for error handling (and I'd prefer to malloc/dealloc in the same level if possible)
+        threads[i].options = calloc(1, sizeof(LoadedTestOptions));
         pthread_create(&threads[i].tid, NULL, runner_thread, &threads[i]);
     }
 
@@ -891,10 +911,16 @@ int main(int argc, char** argv) {
 
     // --- check for thread groupings and tokenize them
 
-    thread_test_groups = malloc(sizeof(GroupNameInfo*) * test_dir_info.dir_count);
+    // this is the max number of groups that will exist. can definitely make this a dynamic array but i prefer
+    // the tradeoff of memory for CPU here b/c GroupNameInfo is literally two fields
+    thread_test_groups = malloc(sizeof(GroupNameInfo) * num_tests);
+    thread_test_groups[DEFAULT_GROUP_ID].thread_count = 0;
+
+    // just some random crap here that no one will ever put in a text file
+    thread_test_groups[DEFAULT_GROUP_ID].group_name = "\0\1";
     // we have access to group_count here for an index
 
-    for (int i = 0; i < test_dir_info.dir_count; ++i) {
+    for (int i = 0; i < num_tests; ++i) {
         // resolve errors
 
         switch (threads[i].err) {
@@ -923,23 +949,25 @@ int main(int argc, char** argv) {
         char* group_str_id = threads[i].options->group.group_name;
         if (group_str_id == NULL) {
             threads[i].options->group.group_id = DEFAULT_GROUP_ID;
+            thread_test_groups[DEFAULT_GROUP_ID].thread_count++;
             continue;
         }
 
         char group_matched = 0;
-        int current_group = 0;
-        for (current_group = 0; current_group < group_count; current_group++) {
+        int current_group = DEFAULT_GROUP_ID + 1;
+        for (current_group = DEFAULT_GROUP_ID + 1; current_group < group_count; current_group++) {
             if (strcmp(group_str_id, thread_test_groups[current_group].group_name) == 0) {
                 group_matched = 1;
                 break;
             }
         }
 
-        if (!group_matched) {
+        if (!group_matched) { // make a new group
             thread_test_groups[current_group].group_name = threads[i].options->group.group_name;
+            thread_test_groups[current_group].thread_count = 0;
             group_count++;
         }
-        else {
+        else { // avoid memory leak with old group name (we will be overwriting group.group_name w/ group.group_id)
             free(threads[i].options->group.group_name);
         }
 
@@ -965,7 +993,7 @@ int main(int argc, char** argv) {
         pthread_barrier_wait(&bar);
     }
 
-    for (int i = 0; i < group_count; ++i) {
+    for (int i = 0; i < num_tests; ++i) {
         // this accounts for already cleaned up threads
         cleanup_runner_thread(&threads[i]);
     }
@@ -979,7 +1007,7 @@ int main(int argc, char** argv) {
     // yes gotos are bad but are okay for cleanup stuff like this from what i've read
     main_cleanup:
 
-    free_char_doubleptr(target_test_directories, test_dir_info.dir_count);
+    free_char_doubleptr(target_test_directories, num_tests);
     free(target_test_directories);
 
     free_gni_strs(thread_test_groups, group_count);
