@@ -1,6 +1,6 @@
 # NOTE: DO NOT DELETE OR MODIFY THIS SCRIPT. YOU ARE LIKELY LOOKING FOR PRETEST.SH
 
-# add nonprivleged student user to disallow students from mucking with the autograder
+# add nonprivileged student user to disallow students from mucking with the autograder
 # run all student code as user
 adduser student --no-create-home --disabled-password -gecos ""
 

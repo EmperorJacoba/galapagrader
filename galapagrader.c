@@ -107,13 +107,6 @@ void free_test_creation_options(TestCreationOptions* ops) {
 }
 
 typedef struct {
-    char* submission_dir;
-    char* result_dir;
-    char* tests_dir;
-    char display_results;
-} ProgramOptions;
-
-typedef struct {
     TestCreationOptions* creation_options;
     char* directory;
     long* target_running_group;
@@ -135,6 +128,12 @@ typedef struct {
     long thread_count;
 } GroupNameInfo;
 
+typedef struct {
+    char* submission_dir;
+    char* result_dir;
+    char* tests_dir;
+    char display_results;
+} ProgramOptions;
 
 void free_program_options(ProgramOptions* prog) {
     free(prog->submission_dir);
@@ -354,14 +353,9 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
 
     char** ret = dir_data.found_test_directories;
 
-    // yes you do have to free this??
+    // yes you do have to free this
     free(dir);
     return ret;
-}
-
-// arg should be char* for target_directory
-void* run_shell_script(void* args) {
-    char* target_directory = args;
 }
 
 struct str_to_token {
@@ -533,7 +527,6 @@ void* runner_thread(void* args) {
     int options_fd = -1;
 
 
-
     char pathbuf[PATH_MAX];
     cat_path_into_buffer(pathbuf, pack->directory, "command");
 
@@ -546,7 +539,6 @@ void* runner_thread(void* args) {
     }
 
     TestCreationOptions* ops = malloc(sizeof(TestCreationOptions));
-
 
     if (ops == NULL) {
         perror("malloc");
@@ -595,7 +587,7 @@ void* runner_thread(void* args) {
     return NULL;
 }
 
-void cleanup_thread(RunnerThreadPackage* thread_package) {
+void cleanup_runner_thread(RunnerThreadPackage* thread_package) {
     // must free here from the main thread to avoid race condition
     if (thread_package->creation_options != NULL) free_test_creation_options(thread_package->creation_options);
     free(thread_package->creation_options);
@@ -758,7 +750,7 @@ int main(int argc, char** argv) {
                    "Test has been aborted.\n", threads[i].directory);
 
             // test is aborted (it returned NULL), so let's clean it up
-            cleanup_thread(&threads[i]);
+            cleanup_runner_thread(&threads[i]);
         }
 
         /// now we want to tokenize groups (i.e merge them so we can isolate them)
