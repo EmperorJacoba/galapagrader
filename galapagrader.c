@@ -39,8 +39,9 @@ char* get_last_child_dir_name(char* dir) {
 
 int copy_directory(char* src_with_trailing_slash, char* dest) {
     // on a time crunch & the code i have found for natively copying a directory is insanely long & resource intensive
-    // we reallly don't care about the output to this, if it matters, then caller can check the return value
-    const char cp_command[] = "cp -r %s* %s > /dev/null";
+    // thus use unix default cp command
+    const char cp_command[] = "cp -r %s* %s";
+    // max len possible command = path maximums for two paths + the size of the command itself
     long command_max_size = PATH_MAX * 2 + sizeof(cp_command);
     char env_copy_command_buf[command_max_size];
 
@@ -64,19 +65,19 @@ typedef enum {
 } Visibility;
 
 typedef enum {
-    INVALID,
-    TIMEOUT,
-    TIME_HIGH,
-    STRICT,
-    VISIBLE,
-    SUCCESS_TEXT,
-    FAILURE_TEXT,
-    DISPLAY_DIFF,
-    DISPLAY_STDOUT,
-    VALUE,
-    NAME,
-    GROUP,
-    POST_COPY,
+    INVALID,        // sentinel to avoid invalid tokens
+    TIMEOUT,        // testing flag
+    TIME_HIGH,      // testing flag
+    STRICT,         // testing flag
+    VISIBLE,        // gradescope results flag
+    SUCCESS_TEXT,   // gradescope results flag
+    FAILURE_TEXT,   // gradescope results flag
+    DISPLAY_DIFF,   // testing flag (print expected next to actual)
+    DISPLAY_STDOUT, // gradescope results flag
+    VALUE,          // gradescope results flag
+    NAME,           // gradescope results flag
+    GROUP,          // testing flag
+    POST_COPY,      // testing flag
 } OptionIdentifier;
 
 typedef struct {
