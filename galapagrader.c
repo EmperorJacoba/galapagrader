@@ -116,6 +116,7 @@ typedef struct {
 typedef struct {
     TestCreationOptions* creation_options;
     char* directory;
+    long* target_running_group;
 
     // barrier to sync options -> test start transitionary period (need to know group ids to coordinate execution)
     // mutex and cond to sync test runs -> need to only allow certain groups to run at certain times for the "group" feature
@@ -559,6 +560,14 @@ void* runner_thread(void* args) {
 
     pthread_barrier_wait(pack->barrier);
 
+    pthread_mutex_lock(pack->tester_mutex);
+
+    // wait FIRST because group id will still be the ptr string here at first
+    // we need to make sure the main thread has directed us to run our tests
+    do {
+        pthread_cond_wait(pack->tester_cond, pack->tester_mutex);
+    } while (*(pack->target_running_group) != ops->group.group_id);
+
 
 
 
@@ -599,11 +608,42 @@ void print_results() {
     printf("PRINT RESULTS TBD");
 }
 
+typedef enum {
+    SH_RUN_FAILURE = -1,
+    SH_EXIT_FAILURE = 0,
+    SH_EXIT_STATUS = 1,
+    SH_OK = 2
+} BashScriptRunStatus;
+
+int run_bash_script(char* script_name) {
+    // use simple shell here b/c
+    int err = system("./pretest.sh");
+    if (err == -1) {
+        fprintf(stderr, "%s failed to run.", script_name);
+        perror("");
+        return SH_RUN_FAILURE;
+    }
+
+    if (!WIFEXITED(err)) {
+        perror("pretest.sh failed to exit correctly; may have encountered an error or have been terminated.");
+        return SH_EXIT_FAILURE;
+    }
+
+    if (WEXITSTATUS(err) != 0) {
+        fprintf(stderr,"\nThe exit status of the test setup script 'pretest.sh' was not 0.\n");
+        return SH_EXIT_STATUS;
+    }
+    return SH_OK;
+}
+
 int main(int argc, char** argv) {
+    // for easy cleanup
     int exit_status = 0;
+
     ProgramOptions* ops = parse_cmd_line_args(argc, argv);
 
     // all ptr nonsense is initted here to make cleanup on error easier
+    // also means many stackable things are on heap. oh well
     char** groups = NULL;
     int group_count = 0;
 
@@ -618,10 +658,14 @@ int main(int argc, char** argv) {
     long command_max_size = PATH_MAX + sizeof(cp_command);
     char env_copy_command_buf[command_max_size];
 
+    // --- get all tests, exit early if no tests found
+
     if ((target_test_directories = get_test_directories(ops->tests_dir, &directory_information)) == NULL) {
         exit_status = 1;
         goto main_cleanup;
     }
+
+    // --- make environment/, copy student code to it
 
     if (!directory_information.environment_exists) {
         if (mkdir("environment", 0700) == -1) {
@@ -635,29 +679,22 @@ int main(int argc, char** argv) {
     int err = system(env_copy_command_buf);
     printf("%d", err);
 
+    // --- run pretest
+
     if (directory_information.pretest_exists) {
-        // use simple shell here b/c
-        int err = system("./pretest.sh");
-        if (err == -1) {
-            perror("pretest.sh failed to run properly");
+        BashScriptRunStatus script_status = run_bash_script("pretest.sh");
+        if (script_status == SH_RUN_FAILURE) {
             exit_status = 29;
             goto main_cleanup;
         }
-
-        if (!WIFEXITED(err)) {
-            perror("pretest.sh failed to exit correctly; may have encountered an error or have been terminated.");
-            exit_status = 1;
-            print_results();
-            goto main_cleanup;
-        }
-
-        if (WEXITSTATUS(err) != 0) {
-            fprintf(stderr,"\nThe exit status of the test setup script 'pretest.sh' was not 0.\n");
+        if (script_status != SH_OK) {
             exit_status = 1;
             print_results();
             goto main_cleanup;
         }
     }
+
+    // --- set up testing threads
 
     threads = malloc(sizeof(RunnerThreadPackage) * directory_information.dir_count);
 
@@ -665,33 +702,42 @@ int main(int argc, char** argv) {
     pthread_mutex_t mutex;
     pthread_cond_t cond;
 
-    // all runner threads + main thread
+                                               // all runner threads           + main thread
     if (pthread_barrier_init(&bar, NULL, directory_information.dir_count + 1)) {
         perror("Error initializing thread barrier");
-        return 1;
+        exit_status = 1;
+        goto main_cleanup;
     }
 
     if (pthread_mutex_init(&mutex, NULL)) {
         perror("Error initializing thread mutex");
-        return 1;
+        exit_status = 1;
+        goto main_cleanup;
     }
 
     if (pthread_cond_init(&cond, NULL)) {
         perror("Error initializing thread condition");
-        return 1;
+        exit_status = 1;
+        goto main_cleanup;
     }
+
+    int working_group = -1;
 
     for (int i = 0; i < directory_information.dir_count; ++i) {
         threads[i].barrier = &bar;
         threads[i].directory = target_test_directories[i];
         threads[i].err = OK;
+        threads[i].target_running_group = &working_group;
         pthread_create(&threads[i].tid, NULL, runner_thread, &threads[i]);
     }
 
-    // wait for all threads to finish init
+    // wait for all threads to finish initting
     pthread_barrier_wait(&bar);
 
+    // --- check for thread groupings and tokenize them
+
     groups = malloc(sizeof(char*) * directory_information.dir_count);
+    // we have access to group_count here for an index
 
     for (int i = 0; i < directory_information.dir_count; ++i) {
         // resolve no command errors
@@ -734,13 +780,21 @@ int main(int argc, char** argv) {
         threads[i].creation_options->group.group_id = gr;
     }
 
+    for (int i = 0; i < group_count; ++i) {
+
+    }
+
+    // yes gotos are bad but are okay for cleanup stuff like this from what i've read
     main_cleanup:
 
     free_char_doubleptr(target_test_directories, directory_information.dir_count);
     free(target_test_directories);
+
     free_char_doubleptr(groups, group_count);
     free(groups);
+
     free(threads);
+
     free_program_options(ops);
 
     return exit_status;
