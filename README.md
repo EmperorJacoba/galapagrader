@@ -171,6 +171,8 @@ This script will also be run inside the `/autograder/source`/`--submission-dir` 
 ## Running from the command line (not within Gradescope)
 
 If you want to run this locally for testing purposes, you can set the input student code and output results directory as needed.
+Note that you will need a user profile named `student` with permissions in the `--environment-dir` to do this.
+Galapagrader will set up `student` automatically in `setup.sh` if you create a test package via the program.
 
 ```commandline
 ./galapagrader --submission-dir /path/to/your/submission/directory --output-dir /path/to/your/results/directory --tests-dir /path/to/your/test/directory --environments-dir /path/to/your/temp/envs/directory --display-results

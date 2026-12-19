@@ -2,6 +2,7 @@
 
 # add nonprivileged student user to disallow students from mucking with the autograder
 # run all student code as user
+# this assumes a debian-based linux image
 adduser student --no-create-home --disabled-password -gecos ""
 
 # put environments here

@@ -50,6 +50,19 @@ int copy_directory(char* src_with_trailing_slash, char* dest) {
     return system(env_copy_command_buf);
 }
 
+int remove_directory_recursive(char* directory) {
+    if (strcmp(directory, "/") == 0) {
+        fprintf(stderr,"WOahhhhh, hold on there pardner! We don' delete root directorees 'round these parts\n");
+        return -1;
+    }
+    const char rm_command[] = "rm -rf %s";
+    long command_max_size = PATH_MAX + sizeof(rm_command);
+    char rm_command_buf[command_max_size];
+
+    snprintf(rm_command_buf, command_max_size, rm_command, directory);
+    return system(rm_command_buf);
+}
+
 typedef enum {
     OK,
     NO_COMMAND,
@@ -618,8 +631,11 @@ void exec_student_test(char* command, PipePackage* pipes) {
         perror("");
     }
 
+    // use runuser -u student
+
+
     // https://stackoverflow.com/a/1511860 (remove need for path parsing nonsense)
-    execl("/bin/sh", "/bin/sh", "-c", command, NULL);
+    execl("/bin/sh", "/bin/sh", "-c", "runuser -u student", command, NULL);
     fprintf(stderr, "Problem executing command %s with execl", command);
     perror("");
     exit(-1);
@@ -688,12 +704,9 @@ void* runner_thread(void* args) {
     // we need to make sure the main thread has directed us to run our tests
     do {
         pthread_cond_wait(pack->tester_cond, pack->tester_mutex);
-
     } while (*(pack->target_running_group) != ops->group.group_id);
 
     pthread_mutex_unlock(pack->tester_mutex);
-
-
 
     PipePackage pipes;
 
@@ -706,10 +719,18 @@ void* runner_thread(void* args) {
 
     cat_path_into_buffer(pathbuf, pack->envs_parent_directory, get_last_child_dir_name(pack->test_directory));
 
-    if (access(pathbuf, F_OK) == 0) {
-        rmdir(pathbuf);
+    // dup this here for clarity and so we can clean up this directory later
+    char* env_working_directory = strdup(pathbuf);
+
+    if (access(env_working_directory, F_OK) == 0) {
+        if (remove_directory_recursive(env_working_directory)) {
+            fprintf(stderr, "There was an error cleaning up a previous instance of the environment directory for %s", pack->test_directory);
+            free(env_working_directory);
+            pthread_barrier_wait(pack->barrier);
+            return NULL;
+        }
     }
-    if (mkdir(pathbuf, 0700) == -1) {
+    if (mkdir(env_working_directory, 0700) == -1) {
         fprintf(stderr, "Could not make environment directory for %s\n", pack->test_directory);
         perror("");
         pthread_barrier_wait(pack->barrier);
@@ -718,9 +739,8 @@ void* runner_thread(void* args) {
 
     // if user provided a test package, copy all the files now
     if (access("test_package/", F_OK) == 0) {
-        copy_directory("test_package/", pathbuf);
+        copy_directory("test_package/", env_working_directory);
     }
-
 
 
     // note that this only copies THIS thread and not all the other ones running (thank god...)
@@ -737,15 +757,12 @@ void* runner_thread(void* args) {
         perror("");
     }
 
-
-
-
-
-    // use runuser -u student
-
+    if (remove_directory_recursive(env_working_directory)) {
+        fprintf(stderr, "There was an error cleaning up a finished instance of the environment directory for %s", pack->test_directory);
+    }
+    free(env_working_directory);
 
     pthread_barrier_wait(pack->barrier);
-
 
     return NULL;
 }
