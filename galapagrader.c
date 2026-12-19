@@ -16,8 +16,8 @@
 #define ENVIRONMENT_NAME "environment"
 
 #define TEXT_DNE (-1)
-#define NO_GROUP (0)
 #define NO_PTS_ASSIGNED (-1)
+#define DEFAULT_GROUP_ID (-1)
 
 typedef enum {
     OK,
@@ -75,6 +75,35 @@ typedef struct {
     char display_diff;
     char display_stdout;
 } TestCreationOptions;
+
+// *test_dir_name must be externally freed! (which it is)
+void init_default_creation_options(TestCreationOptions* ops, char* test_dir_name) {
+    if (ops == NULL) {
+        fprintf(stderr,"Invalid pointer given to initialize default TestCreationOptions.");
+        return;
+    }
+    ops->test_dir_name = test_dir_name;
+    ops->success_text = ops->failure_text = ops->name = ops->post_copy_files = NULL;
+    ops->group.group_name = NULL;
+
+    ops->point_value = NO_PTS_ASSIGNED;
+    ops->timeout = 20000;
+    ops->time_high = INT_MAX;
+
+    ops->strict = 0;
+    ops->display_diff = 1;
+    ops->display_stdout = 1;
+    ops->visible = YES;
+}
+
+// does not free the ptr itself!!
+void free_test_creation_options(TestCreationOptions* ops) {
+    // note that freeing a nullptr does nothing
+    free(ops->success_text);
+    free(ops->failure_text);
+    free(ops->name);
+    free(ops->post_copy_files);
+}
 
 typedef struct {
     char* submission_dir;
@@ -310,31 +339,14 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
 
     char** ret = dir_data.found_test_directories;
 
+    // yes you do have to free this??
+    free(dir);
     return ret;
 }
 
 // arg should be char* for target_directory
 void* run_shell_script(void* args) {
     char* target_directory = args;
-}
-
-void init_default_creation_options(TestCreationOptions* ops, char* test_dir_name) {
-    if (ops == NULL) {
-        fprintf(stderr,"Invalid pointer given to initialize default TestCreationOptions.");
-        return;
-    }
-    ops->test_dir_name = test_dir_name;
-    ops->success_text = ops->failure_text = ops->name = ops->post_copy_files = NULL;
-    ops->group.group_id = NO_GROUP;
-
-    ops->point_value = NO_PTS_ASSIGNED;
-    ops->timeout = 20000;
-    ops->time_high = INT_MAX;
-
-    ops->strict = 0;
-    ops->display_diff = 1;
-    ops->display_stdout = 1;
-    ops->visible = YES;
 }
 
 struct str_to_token {
@@ -404,9 +416,9 @@ void set_token_in_struct(TestCreationOptions* ops, OptionIdentifier id, char* st
             ops->name = strdup(str);
             return;
         case GROUP:
-            // No tokens assigned yet, id is 0 aka NULL aka NO_GROUP
-            // If this happens then group has been assigned. Prevent a memory leak with this
-            if (ops->group.group_id != NO_GROUP) {
+            // No tokens assigned yet, id is NULL aka NO_GROUP
+            // If this happens then group has been assigned. Prevent a memory leak with this if group assigned 2+ times
+            if (ops->group.group_name != NULL) {
                 free(ops->group.group_name);
             }
             ops->group.group_name = strdup(str);
@@ -460,16 +472,28 @@ void parse_test_options(TestCreationOptions* ops, int fd) {
             }
             // for token parsing, make key null terminated string
             line_buf[i] = '\0';
+
             // quick way to remove newline chars
-            line_buf[strcspn(line_buf, "\r\n")] = '\0';
+            // linux/win check, mac check
+            // linux more common so that will likely short circuit in most cases
+            if (line_buf[nread-1] == '\n' || line_buf[nread-1] == '\r') {
+                // if the file was made on a windows machine
+                if (line_buf[nread-2] == '\r') {
+                    line_buf[nread-2] = '\0';
+                }
+                else {
+                    line_buf[nread-1] = '\0';
+                }
+            }
 
             OptionIdentifier token = id_token(line_buf);
 
             if (token == INVALID) {
                 fprintf(stderr,"Unrecognized identifier at line %ld of %s: '%s'\n", line_number, ops->test_dir_name, line_buf);
-                break;
             }
-            set_token_in_struct(ops, token, &line_buf[i+1]);
+            else {
+                set_token_in_struct(ops, token, &line_buf[i+1]);
+            }
 
             break;
         }
@@ -490,19 +514,25 @@ void cat_path_into_buffer(char* pathbuf, char* directory, char* file) {
 
 void* runner_thread(void* args) {
     RunnerThreadPackage* pack = args;
+    int command_fd = -1;
+    int options_fd = -1;
+
+
 
     char pathbuf[PATH_MAX];
     cat_path_into_buffer(pathbuf, pack->directory, "command");
 
     // check command first as we really shouldn't waste time on a test if nothing is there
-    int command_fd;
+    // but keep the fd! we will need that later
     if ((command_fd = open(pathbuf, O_RDONLY) == -1)) {
         pack->err = NO_COMMAND;
         pthread_barrier_wait(pack->barrier);
-        return NULL;
+        goto cleanup;
     }
 
     TestCreationOptions* ops = malloc(sizeof(TestCreationOptions));
+
+
     if (ops == NULL) {
         perror("malloc");
         pack->err = SYSTEM_ERROR;
@@ -512,7 +542,6 @@ void* runner_thread(void* args) {
     init_default_creation_options(ops, pack->directory);
     pack->creation_options = ops;
 
-    int options_fd;
     cat_path_into_buffer(pathbuf, pack->directory, "options");
 
     // no options = skip parse options
@@ -526,14 +555,36 @@ void* runner_thread(void* args) {
 
 
 
+
+
     // use runuser -u student
+
+
+    // I'm sorry for the goto but after reading online this seems to be the *only* justifiable use of goto
+    cleanup:
+
+    // Free ops outside of this thread to avoid race condition where main thread checks content of ops but ops has already
+    // been freed
+
+    if (command_fd != -1) close(command_fd);
+    if (options_fd != -1) close(options_fd);
+
+    return NULL;
 }
 
-void free_char_doubleptr(char*** ptr, int len) {
+void cleanup_thread(RunnerThreadPackage* thread_package) {
+    // must free here from the main thread to avoid race condition
+    if (thread_package->creation_options != NULL) free_test_creation_options(thread_package->creation_options);
+    free(thread_package->creation_options);
+    pthread_join(thread_package->tid, NULL);
+    thread_package->tid = 0;
+}
+
+// Frees the char*'s in a char** but not the char** itself!
+void free_char_doubleptr(char** ptr, int len) {
     for (int i = 0; i < len; ++i) {
         free(ptr[i]);
     }
-    free(*ptr);
 }
 
 int main(int argc, char** argv) {
@@ -578,21 +629,55 @@ int main(int argc, char** argv) {
         pthread_create(&threads[i].tid, NULL, runner_thread, &threads[i]);
     }
 
-    printf("Before barrier\n");
+    // wait for all threads to finish init
     pthread_barrier_wait(&bar);
 
-    printf("After barrier\n");
+    char* groups[directory_information.dir_count];
+    int group_count = 0;
+
     for (int i = 0; i < directory_information.dir_count; ++i) {
+        // resolve no command errors
         if (threads[i].err == NO_COMMAND) {
             printf("Warning: test found in directory %s has no file 'command' to run test from. "
                    "Test has been aborted.\n", threads[i].directory);
 
-            // test is aborted (it returned NULL), so let's clean it
-            pthread_join(threads[i].tid, NULL);
-            threads[i].tid = 0;
+            // test is aborted (it returned NULL), so let's clean it up
+            cleanup_thread(&threads[i]);
         }
+
+        /// now we want to tokenize groups (i.e merge them so we can isolate them)
+        /// note that char* ptrs from group ids themselves are freed here (if already seen)
+        /// or freed with free_char_doubleptr(groups,group_count) below. they all get freed eventually
+
+        char* group_str_id = threads[i].creation_options->group.group_name;
+        if (group_str_id == NULL) {
+            threads[i].creation_options->group.group_id = DEFAULT_GROUP_ID;
+            continue;
+        }
+
+        char group_matched = 0;
+        int gr = 0;
+        for (gr = 0; gr < group_count; gr++) {
+            if (strcmp(group_str_id, groups[gr]) == 0) {
+                group_matched = 1;
+                break;
+            }
+        }
+
+        if (!group_matched) {
+            groups[gr] = threads[i].creation_options->group.group_name;
+            group_count++;
+        }
+        else {
+            free(threads[i].creation_options->group.group_name);
+        }
+
+        // even no group has a group!
+        threads[i].creation_options->group.group_id = gr;
     }
 
-    free_char_doubleptr(&target_test_directories, directory_information.dir_count);
+    free_char_doubleptr(target_test_directories, directory_information.dir_count);
+    free(target_test_directories);
+    free_char_doubleptr(groups, group_count);
     free_program_options(ops);
 }
