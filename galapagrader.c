@@ -681,7 +681,6 @@ int main(int argc, char** argv) {
 
     snprintf(env_copy_command_buf, command_max_size, cp_command, ops->submission_dir);
     int err = system(env_copy_command_buf);
-    printf("%d", err);
 
     // --- run pretest
 

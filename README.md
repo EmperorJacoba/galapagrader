@@ -141,19 +141,21 @@ run concurrently.
 
 ### `pretest.sh`
 
-This is where you should compile/set up your student's files and do any other necessary setup (like install dependencies). 
+This is where you should compile/set up your student's files and do any other necessary setup (like install dependencies).
+You should check for required files here to notify your students if there are files missing with this script.
 This script will be run inside the `/autograder/source` directory 
-(i.e the directory containing the autograder files; `my_test_package/` in the example below, `./`when running outside Gradescope) 
+(i.e the directory containing the autograder files; `my_test_package/` in the example below, `--submission-dir` when running outside Gradescope) 
 
 `stdout` and `stderr` of `pretest.sh` will be displayed to the student to notify them of any errors that occurred during test setup.
 
 If this script fails (i.e. does not return 0), galapagrader will take note, make an early exit (run no tests), and return total test failure to Gradescope.
 If the script fails due to a system issue, galapagrader will exit with a code of 29.
 
+
 ### `posttest.sh`
 
 This is where you should cleanly tear down anything that is necessary to be torn down. 
-This script will also be run inside the `/autograder/source` directory.
+This script will also be run inside the `/autograder/source`/`--submission-dir` directory.
 
 ## Underlying Galapagrader Testing Flow
 
@@ -171,12 +173,14 @@ This script will also be run inside the `/autograder/source` directory.
 If you want to run this locally for testing purposes, you can set the input student code and output results directory as needed.
 
 ```commandline
-./galapagrader --submission-dir /path/to/your/submission/directory --output-dir /path/to/your/results/directory --display-results
+./galapagrader --submission-dir /path/to/your/submission/directory --output-dir /path/to/your/results/directory --tests-dir /path/to/your/test/directory --display-results
 ```
 
 `--submission-dir|-s` is `/autograder/submission` by default. 
 
 `--result-dir|-o` is `/autograder/results` by default.
+
+`--tests-dir|-t` is `./` by default (will be `/autograder/source` in Gradescope usage)
 
 `--display-results|-d` will cat the outputted `/result/dir/results.json` back to you once finished if present.
 
@@ -202,7 +206,7 @@ my_test_package/
     └── (your files)
 ```
 
-Zip up `my_test_package` and upload to gradescope.  
+Zip up the files within `my_test_package` or used the generated zip with `--zip` and upload to Gradescope.  
 
 ### personal (testing) notes
 https://gradescope-autograders.readthedocs.io/en/latest/best_practices/
