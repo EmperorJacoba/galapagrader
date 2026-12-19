@@ -13,13 +13,12 @@ void* thread_fd_junction(void* args) {
         (
             nbytes = read(junc->incoming_fd, buf, JUNCTION_BUFFER_SIZE)
         ) > 0) {
-
-        if (write(junc->fd1, buf, nbytes) != nbytes) {
-            perror("Error when writing to fd1");
-        };
-        if (write(junc->fd2, buf, nbytes) != nbytes) {
-            perror("Error when writing to fd2");
-        }
+            if (write(junc->fd1, buf, nbytes) != nbytes) {
+                perror("Error when writing to fd1");
+            };
+            if (write(junc->fd2, buf, nbytes) != nbytes) {
+                perror("Error when writing to fd2");
+            }
         }
 
     return NULL;

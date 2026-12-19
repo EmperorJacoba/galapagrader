@@ -9,6 +9,9 @@
 #include <pthread.h>
 #include <sys/stat.h>
 
+#include "junction.h"
+#include "pipe_package.h"
+
 #define VERSION "1.0"
 
 #define TEST_DIRECTORY_ID "test_"
@@ -466,9 +469,9 @@ OptionIdentifier id_token(char* token) {
     return INVALID;
 }
 
-void parse_test_options(LoadedTestOptions* ops, int fd) {
+void parse_test_options(LoadedTestOptions* ops, FILE* file_buffer) {
     // need to read line by line and easiest way to do this was with FILE*
-    FILE* file_buffer = fdopen(fd, "r");
+
     char* line_buf = NULL;
     size_t size = 0;
     ssize_t nread;
@@ -521,10 +524,34 @@ void cat_path_into_buffer(char* pathbuf, char* directory, char* file) {
     snprintf(pathbuf, PATH_MAX, "%s/%s", directory, file);
 }
 
+void exec_student_test(char* command, PipePackage* pipes) {
+    if (pipe_close_parent_controlled_fds(pipes) == -1) {
+        fprintf(stderr, "Error when closing parent-controlled pipes in subcommand %s", command);
+        perror("");
+    }
+
+    if (pipe_replace_stdfds(pipes) == -1) {
+        fprintf(stderr, "Fatal error when attempting to redirect output for subcommand %s", command);
+        perror("");
+    }
+
+    // note that this will print to student stderr if this happens
+    if (pipe_close_child_controlled_fds(pipes) == -1) {
+        fprintf(stderr, "Error when closing pipes in subcommand %s", command);
+        perror("");
+    }
+
+    // https://stackoverflow.com/a/1511860 (remove need for path parsing nonsense)
+    execl("/bin/sh", "/bin/sh", "-c", command, NULL);
+    fprintf(stderr, "Problem executing command %s with execl", command);
+    perror("");
+    exit(-1);
+}
+
 void* runner_thread(void* args) {
     RunnerThreadPackage* pack = args;
-    int command_fd = -1;
-    int options_fd = -1;
+    FILE* command_file;
+    FILE* options_file;
 
 
     char pathbuf[PATH_MAX];
@@ -532,11 +559,28 @@ void* runner_thread(void* args) {
 
     // check command first as we really shouldn't waste time on a test if nothing is there
     // but keep the fd! we will need that later
-    if ((command_fd = open(pathbuf, O_RDONLY) == -1)) {
+    if ((command_file = fopen(pathbuf, "r")) == NULL) {
+        pack->err = NO_COMMAND;
+        perror("");
+        pthread_barrier_wait(pack->barrier);
+        goto cleanup;
+    }
+
+    // get command content now so that we can weed out problems parsing command now
+    char* command_txt;
+
+    // using fopen because line buffering is more convenient here
+    size_t size = 0;
+    ssize_t command_len = getline(&command_txt, &size, command_file);
+
+    if (command_len == -1) {
+        fprintf(stderr, "Problem parsing command in test directory '%s'", pack->directory);
         pack->err = NO_COMMAND;
         pthread_barrier_wait(pack->barrier);
         goto cleanup;
     }
+
+    fclose(command_file);
 
     LoadedTestOptions* ops = malloc(sizeof(LoadedTestOptions));
 
@@ -552,8 +596,9 @@ void* runner_thread(void* args) {
     cat_path_into_buffer(pathbuf, pack->directory, "options");
 
     // no options = skip parse options
-    if ((options_fd = open(pathbuf, O_RDONLY)) != -1) {
-        parse_test_options(ops, options_fd);
+    if ((options_file = fopen(pathbuf, "r")) != NULL) {
+        parse_test_options(ops, options_file);
+        fclose(options_file);
     }
 
     pthread_barrier_wait(pack->barrier);
@@ -568,6 +613,26 @@ void* runner_thread(void* args) {
 
     pthread_mutex_unlock(pack->tester_mutex);
 
+    PipePackage pipes;
+
+    if (pipe_package_init(&pipes)) {
+        fprintf(stderr, "Error setting up pipes for test '%s'", pack->directory);
+        perror("");
+        pthread_barrier_wait(pack->barrier);
+        return NULL;
+    }
+
+    pid_t child_id = fork();
+
+    if (child_id == 0) {
+        exec_student_test(command_txt, &pipes);
+    }
+    free(command_txt);
+
+    if (pipe_close_child_controlled_fds(&pipes) == -1) {
+        fprintf(stderr, "Error closing child pipes in parent for test '%s'", pack->directory);
+        perror("");
+    }
 
 
 
@@ -582,9 +647,6 @@ void* runner_thread(void* args) {
 
     // Free ops outside of this thread to avoid race condition where main thread checks content of ops but ops has already
     // been freed
-
-    if (command_fd != -1) close(command_fd);
-    if (options_fd != -1) close(options_fd);
 
     return NULL;
 }
@@ -751,6 +813,11 @@ int main(int argc, char** argv) {
                    "Test has been aborted.\n", threads[i].directory);
 
             // test is aborted (it returned NULL), so let's clean it up
+            cleanup_runner_thread(&threads[i]);
+        }
+
+        if (threads[i].err == SYSTEM_ERROR) {
+            printf("Thread with directory %s ran into a system error. Test has been cancelled.", threads[i].directory);
             cleanup_runner_thread(&threads[i]);
         }
 
