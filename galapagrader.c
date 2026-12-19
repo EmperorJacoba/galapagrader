@@ -130,6 +130,12 @@ typedef struct {
     pid_t child_process_id;
 } RunnerThreadPackage;
 
+typedef struct {
+    char* group_name;
+    long thread_count;
+} GroupNameInfo;
+
+
 void free_program_options(ProgramOptions* prog) {
     free(prog->submission_dir);
     free(prog->result_dir);
@@ -604,6 +610,12 @@ void free_char_doubleptr(char** ptr, int len) {
     }
 }
 
+void free_gni_strs(GroupNameInfo* gni, int len) {
+    for (int i = 0; i < len; ++i) {
+        free(gni[i].group_name);
+    }
+}
+
 void print_results() {
     printf("PRINT RESULTS TBD");
 }
@@ -644,7 +656,7 @@ int main(int argc, char** argv) {
 
     // all ptr nonsense is initted here to make cleanup on error easier
     // also means many stackable things are on heap. oh well
-    char** groups = NULL;
+    GroupNameInfo* thread_test_groups = NULL;
     int group_count = 0;
 
     RunnerThreadPackage* threads = NULL;
@@ -721,7 +733,7 @@ int main(int argc, char** argv) {
         goto main_cleanup;
     }
 
-    int working_group = -1;
+    long working_group = -1;
 
     for (int i = 0; i < directory_information.dir_count; ++i) {
         threads[i].barrier = &bar;
@@ -736,7 +748,7 @@ int main(int argc, char** argv) {
 
     // --- check for thread groupings and tokenize them
 
-    groups = malloc(sizeof(char*) * directory_information.dir_count);
+    thread_test_groups = malloc(sizeof(GroupNameInfo*) * directory_information.dir_count);
     // we have access to group_count here for an index
 
     for (int i = 0; i < directory_information.dir_count; ++i) {
@@ -760,16 +772,16 @@ int main(int argc, char** argv) {
         }
 
         char group_matched = 0;
-        int gr = 0;
-        for (gr = 0; gr < group_count; gr++) {
-            if (strcmp(group_str_id, groups[gr]) == 0) {
+        int current_group = 0;
+        for (current_group = 0; current_group < group_count; current_group++) {
+            if (strcmp(group_str_id, thread_test_groups[current_group].group_name) == 0) {
                 group_matched = 1;
                 break;
             }
         }
 
         if (!group_matched) {
-            groups[gr] = threads[i].creation_options->group.group_name;
+            thread_test_groups[current_group].group_name = threads[i].creation_options->group.group_name;
             group_count++;
         }
         else {
@@ -777,11 +789,18 @@ int main(int argc, char** argv) {
         }
 
         // even no group has a group!
-        threads[i].creation_options->group.group_id = gr;
+        threads[i].creation_options->group.group_id = current_group;
+        thread_test_groups[current_group].thread_count++;
     }
 
     for (int i = 0; i < group_count; ++i) {
+        // reinit barrier so that we can return here once tests are done
+        pthread_barrier_destroy(&bar);
+        pthread_barrier_init(&bar, NULL, thread_test_groups[i].thread_count + 1);
 
+        working_group = i;
+
+        pthread_cond_broadcast(&cond);
     }
 
     // yes gotos are bad but are okay for cleanup stuff like this from what i've read
@@ -790,8 +809,8 @@ int main(int argc, char** argv) {
     free_char_doubleptr(target_test_directories, directory_information.dir_count);
     free(target_test_directories);
 
-    free_char_doubleptr(groups, group_count);
-    free(groups);
+    free_gni_strs(thread_test_groups, group_count);
+    free(thread_test_groups);
 
     free(threads);
 
