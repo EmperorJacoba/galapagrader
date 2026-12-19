@@ -75,12 +75,12 @@ typedef struct {
     char strict;
     char display_diff;
     char display_stdout;
-} TestCreationOptions;
+} LoadedTestOptions;
 
 // *test_dir_name must be externally freed! (which it is)
-void init_default_creation_options(TestCreationOptions* ops, char* test_dir_name) {
+void init_default_test_options(LoadedTestOptions* ops, char* test_dir_name) {
     if (ops == NULL) {
-        fprintf(stderr,"Invalid pointer given to initialize default TestCreationOptions.");
+        fprintf(stderr,"Invalid pointer given to initialize default LoadedTestOptions.");
         return;
     }
     ops->test_dir_name = test_dir_name;
@@ -98,7 +98,7 @@ void init_default_creation_options(TestCreationOptions* ops, char* test_dir_name
 }
 
 // does not free the ptr itself!!
-void free_test_creation_options(TestCreationOptions* ops) {
+void free_test_options(LoadedTestOptions* ops) {
     // note that freeing a nullptr does nothing
     free(ops->success_text);
     free(ops->failure_text);
@@ -107,7 +107,7 @@ void free_test_creation_options(TestCreationOptions* ops) {
 }
 
 typedef struct {
-    TestCreationOptions* creation_options;
+    LoadedTestOptions* options;
     char* directory;
     long* target_running_group;
 
@@ -363,7 +363,7 @@ struct str_to_token {
     OptionIdentifier token;
 };
 
-void set_token_in_struct(TestCreationOptions* ops, OptionIdentifier id, char* str) {
+void set_token_in_struct(LoadedTestOptions* ops, OptionIdentifier id, char* str) {
     switch (id) {
         case TIMEOUT:
             // Timeout = 0 is still bad so atoi conversion is not an issue here
@@ -466,7 +466,7 @@ OptionIdentifier id_token(char* token) {
     return INVALID;
 }
 
-void parse_test_options(TestCreationOptions* ops, int fd) {
+void parse_test_options(LoadedTestOptions* ops, int fd) {
     // need to read line by line and easiest way to do this was with FILE*
     FILE* file_buffer = fdopen(fd, "r");
     char* line_buf = NULL;
@@ -538,7 +538,7 @@ void* runner_thread(void* args) {
         goto cleanup;
     }
 
-    TestCreationOptions* ops = malloc(sizeof(TestCreationOptions));
+    LoadedTestOptions* ops = malloc(sizeof(LoadedTestOptions));
 
     if (ops == NULL) {
         perror("malloc");
@@ -546,8 +546,8 @@ void* runner_thread(void* args) {
         return NULL;
     }
 
-    init_default_creation_options(ops, pack->directory);
-    pack->creation_options = ops;
+    init_default_test_options(ops, pack->directory);
+    pack->options = ops;
 
     cat_path_into_buffer(pathbuf, pack->directory, "options");
 
@@ -591,8 +591,8 @@ void* runner_thread(void* args) {
 
 void cleanup_runner_thread(RunnerThreadPackage* thread_package) {
     // must free here from the main thread to avoid race condition
-    if (thread_package->creation_options != NULL) free_test_creation_options(thread_package->creation_options);
-    free(thread_package->creation_options);
+    if (thread_package->options != NULL) free_test_options(thread_package->options);
+    free(thread_package->options);
     pthread_join(thread_package->tid, NULL);
     thread_package->tid = 0;
 }
@@ -758,9 +758,9 @@ int main(int argc, char** argv) {
         /// note that char* ptrs from group ids themselves are freed here (if already seen)
         /// or freed with free_char_doubleptr(groups,group_count) below. they all get freed eventually
 
-        char* group_str_id = threads[i].creation_options->group.group_name;
+        char* group_str_id = threads[i].options->group.group_name;
         if (group_str_id == NULL) {
-            threads[i].creation_options->group.group_id = DEFAULT_GROUP_ID;
+            threads[i].options->group.group_id = DEFAULT_GROUP_ID;
             continue;
         }
 
@@ -774,15 +774,15 @@ int main(int argc, char** argv) {
         }
 
         if (!group_matched) {
-            thread_test_groups[current_group].group_name = threads[i].creation_options->group.group_name;
+            thread_test_groups[current_group].group_name = threads[i].options->group.group_name;
             group_count++;
         }
         else {
-            free(threads[i].creation_options->group.group_name);
+            free(threads[i].options->group.group_name);
         }
 
         // even no group has a group!
-        threads[i].creation_options->group.group_id = current_group;
+        threads[i].options->group.group_id = current_group;
         thread_test_groups[current_group].thread_count++;
     }
 
