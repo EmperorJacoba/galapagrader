@@ -566,6 +566,8 @@ void* runner_thread(void* args) {
         pthread_cond_wait(pack->tester_cond, pack->tester_mutex);
     } while (*(pack->target_running_group) != ops->group.group_id);
 
+    pthread_mutex_unlock(pack->tester_mutex);
+
 
 
 
@@ -789,9 +791,14 @@ int main(int argc, char** argv) {
         pthread_barrier_destroy(&bar);
         pthread_barrier_init(&bar, NULL, thread_test_groups[i].thread_count + 1);
 
-        working_group = i;
+        pthread_mutex_lock(&mutex);
 
+        working_group = i;
         pthread_cond_broadcast(&cond);
+
+        pthread_mutex_unlock(&mutex);
+
+        pthread_barrier_wait(&bar);
     }
 
     // yes gotos are bad but are okay for cleanup stuff like this from what i've read
