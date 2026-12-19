@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -23,10 +24,35 @@
 #define NO_PTS_ASSIGNED (-1)
 #define DEFAULT_GROUP_ID (-1)
 
+char* get_last_child_dir_name(char* dir) {
+    // want to get dir name for unique environment names as this is guaranteed to be unique
+    // this WILL have a / because of how the directories are parsed in main()
+    size_t t_dir_len = strlen(dir);
+    for (size_t i = t_dir_len; i > 0; i--) {
+        if (dir[i - 1] == '/') {
+            return dir + i;
+            break;
+        }
+    }
+    return NULL;
+}
+
+int copy_directory(char* src_with_trailing_slash, char* dest) {
+    // on a time crunch & the code i have found for natively copying a directory is insanely long & resource intensive
+    // we reallly don't care about the output to this, if it matters, then caller can check the return value
+    const char cp_command[] = "cp -r %s* %s > /dev/null";
+    long command_max_size = PATH_MAX * 2 + sizeof(cp_command);
+    char env_copy_command_buf[command_max_size];
+
+    snprintf(env_copy_command_buf, command_max_size, cp_command, src_with_trailing_slash, dest);
+    return system(env_copy_command_buf);
+}
+
 typedef enum {
     OK,
     NO_COMMAND,
     BAD_OPTIONS,
+    BAD_TEST_DIR_NAME,
     SYSTEM_ERROR
 } TestThreadError;
 
@@ -54,14 +80,13 @@ typedef enum {
 } OptionIdentifier;
 
 typedef struct {
-    // These are stored as positions so that we can read options once but not have to store the actual text in memory
-    // Store as the character directly after the equals sign
     char* test_dir_name;
 
     char* success_text;
     char* failure_text;
     char* name;
     char* post_copy_files;
+    long test_number;
 
     // Scan group name at first, tokenize it once found (might as well be long because sizeof(*) = sizeof(long)
     union {
@@ -69,7 +94,6 @@ typedef struct {
         long group_id;
     } group;
 
-    // These are small enough to the point that we might as well just keep them when we see them
     int point_value;
     int time_high;
     int timeout;
@@ -81,14 +105,47 @@ typedef struct {
 } LoadedTestOptions;
 
 // *test_dir_name must be externally freed! (which it is)
-void init_default_test_options(LoadedTestOptions* ops, char* test_dir_name) {
+int init_default_test_options(LoadedTestOptions* ops, char* test_dir_name) {
     if (ops == NULL) {
-        fprintf(stderr,"Invalid pointer given to initialize default LoadedTestOptions.");
-        return;
+        fprintf(stderr,"Invalid pointer given to initialize default LoadedTestOptions.\n");
+        return 1;
     }
-    ops->test_dir_name = test_dir_name;
     ops->success_text = ops->failure_text = ops->name = ops->post_copy_files = NULL;
     ops->group.group_name = NULL;
+
+    ops->test_dir_name = test_dir_name;
+
+    char* folder_name = get_last_child_dir_name(test_dir_name);
+
+    char dig_found = 0;
+    int digit_start = 0;
+    while (folder_name[digit_start] != '\0') {
+        if (isdigit(test_dir_name[digit_start])) {
+            dig_found = 1;
+            break;
+        }
+        digit_start++;
+    }
+
+    if (dig_found == 0) {
+        fprintf(stderr, "Directory %s is missing required test number. (no num found)\n", test_dir_name);
+        return 1;
+    }
+
+    // Anything passed in here is guaranteed to have `test_` as the starting 5 chars.
+    // So start here in order to parse the test number.
+    char* start_ptr = ops->test_dir_name + digit_start;
+    char* end_ptr = NULL;
+    ops->test_number = strtol(start_ptr, &end_ptr, 10);
+
+    if (start_ptr == end_ptr) {
+        printf("%s, %s, %ld\n", start_ptr, ops->test_dir_name, ops->test_number);
+        fprintf(stderr, "Directory %s is missing required test number. (no nums found)\n", test_dir_name);
+        return 1;
+    }
+
+    printf("%ld, %s\n", ops->test_number, ops->test_dir_name);
+
 
     ops->point_value = NO_PTS_ASSIGNED;
     ops->timeout = 20000;
@@ -98,6 +155,8 @@ void init_default_test_options(LoadedTestOptions* ops, char* test_dir_name) {
     ops->display_diff = 1;
     ops->display_stdout = 1;
     ops->visible = YES;
+
+    return 0;
 }
 
 // does not free the ptr itself!!
@@ -111,12 +170,14 @@ void free_test_options(LoadedTestOptions* ops) {
 
 typedef struct {
     LoadedTestOptions* options;
-    char* directory;
+    char* test_directory;
+    char* envs_parent_directory;
     long* target_running_group;
 
     // barrier to sync options -> test start transitionary period (need to know group ids to coordinate execution)
     // mutex and cond to sync test runs -> need to only allow certain groups to run at certain times for the "group" feature
     pthread_t tid;
+    char reaped;
     pthread_barrier_t* barrier;
     pthread_mutex_t* tester_mutex;
     pthread_cond_t* tester_cond;
@@ -135,6 +196,7 @@ typedef struct {
     char* submission_dir;
     char* result_dir;
     char* tests_dir;
+    char* env_dir;
     char display_results;
 } ProgramOptions;
 
@@ -142,6 +204,7 @@ void free_program_options(ProgramOptions* prog) {
     free(prog->submission_dir);
     free(prog->result_dir);
     free(prog->tests_dir);
+    free(prog->env_dir);
     free(prog);
 }
 
@@ -161,6 +224,7 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
         {"submission-dir", required_argument, NULL, 's'},
         {"tests-dir", required_argument, NULL, 't'},
         {"result-dir", required_argument, NULL, 'o'},
+        {"environment-dir", required_argument, NULL, 'e'},
         {"display-results", no_argument, NULL, 'd'},
         {"help", no_argument, NULL, 'h'},
         {0,0,0,0}
@@ -170,7 +234,7 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
 
     while (1) {
         int option_index;
-        int c = getopt_long(argc, argv, "s:o:t:dh", options, &option_index);
+        int c = getopt_long(argc, argv, "s:o:t:e:dh", options, &option_index);
         if (c == -1)
             break;
 
@@ -199,6 +263,10 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
             case 't':
                 free(prog->tests_dir);
                 prog->tests_dir = buf;
+                break;
+            case 'e':
+                free(prog->env_dir);
+                prog->env_dir = buf;
                 break;
             case 'd':
                 prog->display_results = 1;
@@ -297,6 +365,7 @@ int check_for_test_directory(char* dir_name, WorkingDirectoryData* dir_data) {
     return 0;
 }
 
+// Gives all test_ named directories with absolute path and other checks about the directory containing tests.
 char** get_test_directories(char* directory, TestDirectoryInformation* directory_information) {
     DIR* dir = opendir(directory);
     if (dir == NULL) {
@@ -515,7 +584,6 @@ void parse_test_options(LoadedTestOptions* ops, FILE* file_buffer) {
 
     // docs say to free here for getline usage
     free(line_buf);
-    fclose(file_buffer);
 }
 
 // Assumes sizeof(pathbuf) = PATH_MAX.
@@ -550,20 +618,20 @@ void exec_student_test(char* command, PipePackage* pipes) {
 
 void* runner_thread(void* args) {
     RunnerThreadPackage* pack = args;
+    LoadedTestOptions* ops = pack->options;
     FILE* command_file;
     FILE* options_file;
 
 
     char pathbuf[PATH_MAX];
-    cat_path_into_buffer(pathbuf, pack->directory, "command");
+    cat_path_into_buffer(pathbuf, pack->test_directory, "command");
 
     // check command first as we really shouldn't waste time on a test if nothing is there
-    // but keep the fd! we will need that later
     if ((command_file = fopen(pathbuf, "r")) == NULL) {
         pack->err = NO_COMMAND;
         perror("");
         pthread_barrier_wait(pack->barrier);
-        goto cleanup;
+        return NULL;
     }
 
     // get command content now so that we can weed out problems parsing command now
@@ -574,26 +642,28 @@ void* runner_thread(void* args) {
     ssize_t command_len = getline(&command_txt, &size, command_file);
 
     if (command_len == -1) {
-        fprintf(stderr, "Problem parsing command in test directory '%s'", pack->directory);
+        fprintf(stderr, "Problem parsing command in test directory '%s'", pack->test_directory);
         pack->err = NO_COMMAND;
         pthread_barrier_wait(pack->barrier);
-        goto cleanup;
+        return NULL;
     }
 
     fclose(command_file);
 
-    LoadedTestOptions* ops = malloc(sizeof(LoadedTestOptions));
-
     if (ops == NULL) {
         perror("malloc");
         pack->err = SYSTEM_ERROR;
+        pthread_barrier_wait(pack->barrier);
         return NULL;
     }
 
-    init_default_test_options(ops, pack->directory);
-    pack->options = ops;
+    if (init_default_test_options(pack->options, pack->test_directory) == 1) {
+        pack->err = BAD_TEST_DIR_NAME;
+        pthread_barrier_wait(pack->barrier);
+        return NULL;
+    }
 
-    cat_path_into_buffer(pathbuf, pack->directory, "options");
+    cat_path_into_buffer(pathbuf, pack->test_directory, "options");
 
     // no options = skip parse options
     if ((options_file = fopen(pathbuf, "r")) != NULL) {
@@ -616,21 +686,39 @@ void* runner_thread(void* args) {
     PipePackage pipes;
 
     if (pipe_package_init(&pipes)) {
-        fprintf(stderr, "Error setting up pipes for test '%s'", pack->directory);
+        fprintf(stderr, "Error setting up pipes for test '%s'\n", pack->test_directory);
         perror("");
         pthread_barrier_wait(pack->barrier);
         return NULL;
     }
 
+    cat_path_into_buffer(pathbuf, pack->envs_parent_directory, get_last_child_dir_name(pack->test_directory));
+
+    if (access(pathbuf, F_OK) == 0) {
+        rmdir(pathbuf);
+    }
+    if (mkdir(pathbuf, 0700) == -1) {
+        fprintf(stderr, "Could not make environment directory for %s\n", pack->test_directory);
+        perror("");
+        pthread_barrier_wait(pack->barrier);
+        return NULL;
+    }
+
+    // if user provided a test package, copy all the files now
+    if (access("test_package/", F_OK) == 0) {
+        copy_directory("test_package/", pathbuf);
+    }
+
     pid_t child_id = fork();
 
     if (child_id == 0) {
+        chdir(pathbuf);
         exec_student_test(command_txt, &pipes);
     }
     free(command_txt);
 
     if (pipe_close_child_controlled_fds(&pipes) == -1) {
-        fprintf(stderr, "Error closing child pipes in parent for test '%s'", pack->directory);
+        fprintf(stderr, "Error closing child pipes in parent for test '%s'\n", pack->test_directory);
         perror("");
     }
 
@@ -641,22 +729,20 @@ void* runner_thread(void* args) {
 
     // use runuser -u student
 
-
-    // I'm sorry for the goto but after reading online this seems to be the *only* justifiable use of goto
-    cleanup:
-
-    // Free ops outside of this thread to avoid race condition where main thread checks content of ops but ops has already
-    // been freed
+    pthread_barrier_wait(pack->barrier);
 
     return NULL;
 }
 
 void cleanup_runner_thread(RunnerThreadPackage* thread_package) {
     // must free here from the main thread to avoid race condition
+    if (thread_package->reaped == 1) return;
+
     if (thread_package->options != NULL) free_test_options(thread_package->options);
     free(thread_package->options);
     pthread_join(thread_package->tid, NULL);
     thread_package->tid = 0;
+    thread_package->reaped = 1;
 }
 
 // Frees the char*'s in a char** but not the char** itself!
@@ -718,24 +804,20 @@ int main(int argc, char** argv) {
     RunnerThreadPackage* threads = NULL;
 
     char** target_test_directories;
-    TestDirectoryInformation directory_information;
+    TestDirectoryInformation test_dir_info;
 
-    // on a time crunch & the code i have found for natively copying a directory is insanely long & resource intensive
-    // MAKE OWN COPY CODE LATER
-    const char cp_command[] = "cp -r %s* ./environment/";
-    long command_max_size = PATH_MAX + sizeof(cp_command);
-    char env_copy_command_buf[command_max_size];
+
 
     // --- get all tests, exit early if no tests found
 
-    if ((target_test_directories = get_test_directories(ops->tests_dir, &directory_information)) == NULL) {
+    if ((target_test_directories = get_test_directories(ops->tests_dir, &test_dir_info)) == NULL) {
         exit_status = 1;
         goto main_cleanup;
     }
 
     // --- make environment/, copy student code to it
 
-    if (!directory_information.environment_exists) {
+    if (!test_dir_info.environment_exists) {
         if (mkdir("environment", 0700) == -1) {
             perror("Could not make environment directory");
             exit_status = 1;
@@ -743,12 +825,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    snprintf(env_copy_command_buf, command_max_size, cp_command, ops->submission_dir);
-    int err = system(env_copy_command_buf);
+    copy_directory(ops->submission_dir, "./environment/");
 
     // --- run pretest
 
-    if (directory_information.pretest_exists) {
+    if (test_dir_info.pretest_exists) {
         BashScriptRunStatus script_status = run_bash_script("pretest.sh");
         if (script_status == SH_RUN_FAILURE) {
             exit_status = 29;
@@ -763,14 +844,14 @@ int main(int argc, char** argv) {
 
     // --- set up testing threads
 
-    threads = malloc(sizeof(RunnerThreadPackage) * directory_information.dir_count);
+    threads = malloc(sizeof(RunnerThreadPackage) * test_dir_info.dir_count);
 
     pthread_barrier_t bar;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
 
                                                // all runner threads           + main thread
-    if (pthread_barrier_init(&bar, NULL, directory_information.dir_count + 1)) {
+    if (pthread_barrier_init(&bar, NULL, test_dir_info.dir_count + 1)) {
         perror("Error initializing thread barrier");
         exit_status = 1;
         goto main_cleanup;
@@ -790,11 +871,16 @@ int main(int argc, char** argv) {
 
     long working_group = -1;
 
-    for (int i = 0; i < directory_information.dir_count; ++i) {
+    for (int i = 0; i < test_dir_info.dir_count; ++i) {
+        threads[i].reaped = 0;
         threads[i].barrier = &bar;
-        threads[i].directory = target_test_directories[i];
+        threads[i].tester_mutex = &mutex;
+        threads[i].tester_cond = &cond;
+        threads[i].test_directory = target_test_directories[i];
         threads[i].err = OK;
         threads[i].target_running_group = &working_group;
+        threads[i].envs_parent_directory = ops->env_dir;
+        threads[i].options = malloc(sizeof(LoadedTestOptions));
         pthread_create(&threads[i].tid, NULL, runner_thread, &threads[i]);
     }
 
@@ -803,22 +889,29 @@ int main(int argc, char** argv) {
 
     // --- check for thread groupings and tokenize them
 
-    thread_test_groups = malloc(sizeof(GroupNameInfo*) * directory_information.dir_count);
+    thread_test_groups = malloc(sizeof(GroupNameInfo*) * test_dir_info.dir_count);
     // we have access to group_count here for an index
 
-    for (int i = 0; i < directory_information.dir_count; ++i) {
-        // resolve no command errors
-        if (threads[i].err == NO_COMMAND) {
-            printf("Warning: test found in directory %s has no file 'command' to run test from. "
-                   "Test has been aborted.\n", threads[i].directory);
+    for (int i = 0; i < test_dir_info.dir_count; ++i) {
+        // resolve errors
 
-            // test is aborted (it returned NULL), so let's clean it up
-            cleanup_runner_thread(&threads[i]);
-        }
+        switch (threads[i].err) {
+            case NO_COMMAND:
+                printf("Warning: test found in directory %s has no file 'command' to run test from. "
+                        "Test has been aborted.\n", threads[i].test_directory);
 
-        if (threads[i].err == SYSTEM_ERROR) {
-            printf("Thread with directory %s ran into a system error. Test has been cancelled.", threads[i].directory);
-            cleanup_runner_thread(&threads[i]);
+                // test is aborted (it returned NULL), so let's clean it up
+                cleanup_runner_thread(&threads[i]);
+                break;
+            case SYSTEM_ERROR:
+                printf("Thread with directory %s ran into a system error. Test has been cancelled.\n", threads[i].test_directory);
+                cleanup_runner_thread(&threads[i]);
+                break;
+            case BAD_TEST_DIR_NAME:
+                printf("Thread with directory %s could not identify its test number. Test has been cancelled.\n", threads[i].test_directory);
+                cleanup_runner_thread(&threads[i]);
+            default:
+                break;
         }
 
         /// now we want to tokenize groups (i.e merge them so we can isolate them)
@@ -853,6 +946,8 @@ int main(int argc, char** argv) {
         thread_test_groups[current_group].thread_count++;
     }
 
+    // -- now let the threads run their tests as needed
+
     for (int i = 0; i < group_count; ++i) {
         // reinit barrier so that we can return here once tests are done
         pthread_barrier_destroy(&bar);
@@ -868,10 +963,15 @@ int main(int argc, char** argv) {
         pthread_barrier_wait(&bar);
     }
 
+    for (int i = 0; i < group_count; ++i) {
+        // this accounts for already cleaned up threads
+        cleanup_runner_thread(&threads[i]);
+    }
+
     // yes gotos are bad but are okay for cleanup stuff like this from what i've read
     main_cleanup:
 
-    free_char_doubleptr(target_test_directories, directory_information.dir_count);
+    free_char_doubleptr(target_test_directories, test_dir_info.dir_count);
     free(target_test_directories);
 
     free_gni_strs(thread_test_groups, group_count);

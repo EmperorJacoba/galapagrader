@@ -4,10 +4,14 @@ project(galapagrader C)
 set(CMAKE_C_STANDARD 99)
 
 add_executable(galapagrader galapagrader.c
+        pipe_package.h
+        pipe_package.c
         junction.c
         junction.h)
 add_executable(galapagrader_test_creator
         pipe_package.h
         pipe_package.c
+        junction.c
+        junction.h
         test_creator.c
 )

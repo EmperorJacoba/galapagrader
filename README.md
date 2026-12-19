@@ -22,7 +22,7 @@ The basic idea of this autograder is that there are three stages to a test suite
 Every test is a folder, structured as such. 
 
 ```
-test_<number>_<name>/
+test_<number>_<your_text_here>/
 ├── command
 ├── stdin
 ├── stdout
@@ -36,11 +36,10 @@ test_<number>_<name>/
 
 All files are plaintext. All files are optional, except for `command`.
 
-`<number>` is the numerical ID for the test. This will dictate how the tests are ordered in Gradescope. If there are duplicate test IDs, one (at random) will be assigned the next largest available value in the test suite.
-Test numbers will be assigned randomly if a number is not given before `<name>`.
+`<number>` a required the numerical ID for the test. This will dictate how the tests are ordered in Gradescope. If there is a duplicate test ID, one (at random) will be assigned the next largest available value in the test suite.
 
-`<name>` is the plaintext name for the test to appear in Gradescope. 
-Note that there is also a `name` field available for `options`; if both are present, the value `name="<name>"` in `options` will be prioritized.
+Anything after `test_<number>_` will be ignored. This is so that you can create a descriptive name alongside the test number,
+although the name that will actually appear in Gradescope will be dictated by `name=<your name here>` in `options`.
 
 The command will not be run in the test folder itself to prevent students from accessing and modifying the expected outputs.
 All other files in this directory are up to your discretion. All files in `test_package/` will be copied to the testing environment, [specified below](#Test-Environment,-Setup,-Teardown), only for that specified test.
@@ -62,6 +61,7 @@ You can either populate this data manually, or use [`galapagrader_test_creator`]
 ### Test Options for `options`
 
 Options listed in `options` should be in `<option_key>=<option_value>` form, with no spaces between `<option_key>` and `<option_value>`, nor leading nor lagging spaces. All time values are measured in milliseconds.
+Values are always separated by newlines, meaning quotes are not required for long strings (e.g. `name`.). 
 
 | Option                  | Purpose                                                                                                                                                                                                                                                                                                                                                                                                | Example Usage                                                                               | Default                                                       |
 |-------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------|---------------------------------------------------------------|
@@ -69,8 +69,8 @@ Options listed in `options` should be in `<option_key>=<option_value>` form, wit
 | `time_expectation_high` | How long the test is expected to run for at maximum. This is to weed out students who may be using an more inefficient algorithm than is required by the assignment. The test will fail if the process's CPU time falls short of this value. <br> This is different from `timeout` in that the program will not be killed if it exceeds this time. `stdout` and `stderr` comparisons will still occur. | `time_expect_high=6000`                                                                     | `2^64 - 1`                                                    |
 | `strict`                | Does the student get credit with incorrect spacing/capitalization in their output?                                                                                                                                                                                                                                                                                                                     | `strict=yes` <br> `strict=no`                                                               | `no`                                                          |
 | `visible`               | Should this test be visible to the student on Gradescope?                                                                                                                                                                                                                                                                                                                                              | `visible=yes` <br>`visible=no` <br> `visible=after_due_date` <br> `visible=after_published` | `yes`                                                         |
-| `success_text`          | Text to display on Gradescope when test is successful. Surround with quotes.                                                                                                                                                                                                                                                                                                                           | `success_text="Good job my fine student!!"`                                                 | `Test passed.`                                                |
-| `failure_text`          | Text to display on Gradescope when test fails normally (i.e. program did not seg fault, timeout, or otherwise fail). Surround with quotes.                                                                                                                                                                                                                                                             | `failure_text="You are a terrible student!!! Drop out now!!!"`                              | `Test failed.`                                                |
+| `success_text`          | Text to display on Gradescope when test is successful. Surround with quotes.                                                                                                                                                                                                                                                                                                                           | `success_text=Good job my fine student!!`                                                   | `Test passed.`                                                |
+| `failure_text`          | Text to display on Gradescope when test fails normally (i.e. program did not seg fault, timeout, or otherwise fail). Surround with quotes.                                                                                                                                                                                                                                                             | `failure_text=You are a terrible student!!! Drop out now!!!`                                | `Test failed.`                                                |
 | `display_diff`          | Should Gradescope provide stdout comparison feedback to the student when their output is wrong?                                                                                                                                                                                                                                                                                                        | `display_diff=yes` <br> `display_diff=no`                                                   | `yes`                                                         |
 | `display_stdout`        | Should Gradescope give the student back their stdout?                                                                                                                                                                                                                                                                                                                                                  | `display_stdout=yes` <br> `display_stdout=no`                                               | `yes`                                                         |
 | `value`                 | How many points is this test worth?                                                                                                                                                                                                                                                                                                                                                                    | `value=20`                                                                                  | See below                                                     |
@@ -93,7 +93,7 @@ timeout_expectation_low=1250
 value=15
 display_stdout=no
 strict=yes
-failure_text="Output does not follow the class standards. Please do not delete formatting statements."
+failure_text=Output does not follow the class standards. Please do not delete formatting statements.
 ```
 
 ## `galapagrader_test_creator`
@@ -161,7 +161,7 @@ This script will also be run inside the `/autograder/source`/`--submission-dir` 
 
 1. Load student submission into `environment/`
 2. Run pretest.sh 
-3. Duplicate `environment/` to temporary directories for tests to run inside of 
+3. Duplicate `environment/` with assets in `test_package/` to temporary directories for tests to run inside of
 4. Run tests (signaled with `test_`) inside their own separate `environment/`s 
 5. Clean up `environment/` directories 
 6. Run posttest.sh 
@@ -173,7 +173,7 @@ This script will also be run inside the `/autograder/source`/`--submission-dir` 
 If you want to run this locally for testing purposes, you can set the input student code and output results directory as needed.
 
 ```commandline
-./galapagrader --submission-dir /path/to/your/submission/directory --output-dir /path/to/your/results/directory --tests-dir /path/to/your/test/directory --display-results
+./galapagrader --submission-dir /path/to/your/submission/directory --output-dir /path/to/your/results/directory --tests-dir /path/to/your/test/directory --environments-dir /path/to/your/temp/envs/directory --display-results
 ```
 
 `--submission-dir|-s` is `/autograder/submission` by default. 
@@ -184,9 +184,11 @@ If you want to run this locally for testing purposes, you can set the input stud
 
 `--display-results|-d` will cat the outputted `/result/dir/results.json` back to you once finished if present.
 
+`--environment-dir|-e` will be the temporary location where `environment/`s are created for testing purposes.
+
 ## Overall grader structure and usage
 
-To create your test package, use `./galapagrader --generate-from <your_directory> --name <name>` to create a new test suite, 
+To create your test suite, use `./galapagrader --generate-from <your_directory> --name <name>` to create a new test suite, 
 optionally with `--zip` to automatically zip the grader for use with Gradescope. This will create a directory/zip file
 with `galapagrader` and required Gradescope files with `pretest.sh`, `posttest.sh`, `test_` named directories, and your
 `environment/` coming from `<your_directory>`.
