@@ -46,7 +46,7 @@ All other files in this directory are up to your discretion.
 
 All files in `test_package/` will be copied to the testing environment, [specified below](#Test-Environment,-Setup,-Teardown), only for that specified test.
 
-The directory name `__temp` is reserved.
+The directory name `__temp` and the file name `__extra_stdout` are reserved.
 
 You can either populate this data manually, or use [`galapagrader_test_creator`](#galapagrader_test_creator) to create a test folder from a single run of a program.
 

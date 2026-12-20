@@ -29,6 +29,34 @@
 
 int local_runthrough = 0;
 
+typedef enum {
+    SH_RUN_FAILURE = -1,
+    SH_EXIT_FAILURE = 0,
+    SH_EXIT_STATUS = 1,
+    SH_OK = 2
+} BashScriptRunStatus;
+
+int run_bash_script(char* script_name) {
+    // use simple shell here b/c
+    int err = system(script_name);
+    if (err == -1) {
+        fprintf(stderr, "%s failed to run.", script_name);
+        perror("");
+        return SH_RUN_FAILURE;
+    }
+
+    if (!WIFEXITED(err)) {
+        perror("pretest.sh failed to exit correctly; may have encountered an error or have been terminated.");
+        return SH_EXIT_FAILURE;
+    }
+
+    if (WEXITSTATUS(err) != 0) {
+        fprintf(stderr,"\nThe exit status of the test setup script '%s' was not 0.\n", script_name);
+        return SH_EXIT_STATUS;
+    }
+    return SH_OK;
+}
+
 char* get_last_child_dir_name(char* dir) {
     // want to get dir name for unique environment names as this is guaranteed to be unique
     // this WILL have a / because of how the directories are parsed in main()
@@ -68,6 +96,19 @@ int remove_directory_recursive(char* directory) {
     return system(rm_command_buf);
 }
 
+int copy_file_contents_to_another(FILE* receiver, FILE* source) {
+    ssize_t source_bytes;
+    char buf[JUNCTION_BUFFER_SIZE]; // 8192
+    while ((source_bytes = fread(buf, 1, sizeof(buf), source)) > 0) {
+        size_t dest_bytes = fwrite(buf, 1, source_bytes, receiver);
+        if (dest_bytes < source_bytes) {
+            perror("Error when copying file contents (copy_file_contents_to_another)");
+            return 1;
+        }
+    }
+    return 0;
+}
+
 typedef enum {
     OK,
     NO_COMMAND,
@@ -96,7 +137,7 @@ typedef enum {
     VALUE,          // gradescope results flag
     NAME,           // gradescope results flag
     GROUP,          // testing flag
-    POST_COPY,      // testing flag
+    POST_COPY,      // testing flag (not currently functional)
 } OptionIdentifier;
 
 typedef struct {
@@ -963,14 +1004,53 @@ void* runner_thread(void* args) {
 
     int stderr_comp = compare_two_files(expected_stderr, real_stderr, ops->strict);
     int stdout_comp = compare_two_files(expected_stdout, real_stdout, ops->strict);
-    fclose(expected_stderr);
+
+    if (fseek(real_stdout, 0L, SEEK_END) != 0) {
+        fprintf(real_stdout, "\n-----STDERR-----\n");
+        copy_file_contents_to_another(real_stdout, real_stderr);
+    }
     fclose(real_stderr);
-    fclose(expected_stdout);
+
+    cat_path_into_buffer(pathbuf, pack->test_directory, "extra.sh");
+    if (access(pathbuf, F_OK) == 0) {
+        // we want to run this in environment/ but keep the main process here
+        // put log in file in environment for us to pick up later
+        char extra_cmd_template[] = "cd %s; ./extra.sh > __extra_stdout 2>&1";
+        long command_size = (long)strlen(env_working_directory) + sizeof(extra_cmd_template);
+        char real_command_buf[command_size];
+        snprintf(real_command_buf, command_size, extra_cmd_template, env_working_directory);
+
+        if (run_bash_script(real_command_buf) != SH_OK) {
+            pack->thread_test_passed = 0;
+        }
+
+        cat_path_into_buffer(pathbuf, env_working_directory, "__extra_stdout");
+        FILE* script_log;
+        if ((script_log = fopen(pathbuf, "r")) != NULL) {
+            fprintf(real_stdout, "\n-----CUSTOM TESTS (extra.sh)-----\n");
+            copy_file_contents_to_another(real_stdout, script_log);
+            fclose(script_log);
+        }
+    }
 
     if (stderr_comp + stdout_comp != 0) {
         pack->thread_test_passed = 0;
         pack->pass_fail_specific_info = "Expected stdout/stderr does not match produced stdout/stderr.";
+
+        if (ops->display_diff) {
+            if (expected_stdout != NULL && fseek(expected_stdout, 0L, SEEK_SET)) {
+                fprintf(real_stdout, "\n-----EXPECTED STDOUT-----\n");
+                copy_file_contents_to_another(real_stdout, expected_stdout);
+            }
+            if (expected_stderr != NULL && fseek(expected_stderr, 0L, SEEK_SET)) {
+                fprintf(real_stdout, "\n-----EXPECTED STDERR-----\n");
+                copy_file_contents_to_another(real_stdout, expected_stderr);
+            }
+        }
     }
+
+    if (expected_stderr != NULL) fclose(expected_stderr);
+    if (expected_stdout != NULL) fclose(expected_stdout);
 
     if (remove_directory_recursive(env_working_directory)) {
         fprintf(stderr, "There was an error cleaning up a "
@@ -1019,34 +1099,6 @@ void print_results() {
     printf("PRINT RESULTS TBD");
 }
 
-typedef enum {
-    SH_RUN_FAILURE = -1,
-    SH_EXIT_FAILURE = 0,
-    SH_EXIT_STATUS = 1,
-    SH_OK = 2
-} BashScriptRunStatus;
-
-int run_bash_script(char* script_name) {
-    // use simple shell here b/c
-    int err = system("./pretest.sh");
-    if (err == -1) {
-        fprintf(stderr, "%s failed to run.", script_name);
-        perror("");
-        return SH_RUN_FAILURE;
-    }
-
-    if (!WIFEXITED(err)) {
-        perror("pretest.sh failed to exit correctly; may have encountered an error or have been terminated.");
-        return SH_EXIT_FAILURE;
-    }
-
-    if (WEXITSTATUS(err) != 0) {
-        fprintf(stderr,"\nThe exit status of the test setup script 'pretest.sh' was not 0.\n");
-        return SH_EXIT_STATUS;
-    }
-    return SH_OK;
-}
-
 int main(int argc, char** argv) {
     // for easy cleanup
     int exit_status = 0;
@@ -1089,7 +1141,7 @@ int main(int argc, char** argv) {
     // --- run pretest
 
     if (test_dir_info.pretest_exists) {
-        BashScriptRunStatus script_status = run_bash_script("pretest.sh");
+        BashScriptRunStatus script_status = run_bash_script("./pretest.sh");
         if (script_status == SH_RUN_FAILURE) {
             exit_status = 29;
             goto main_cleanup;
@@ -1241,7 +1293,7 @@ int main(int argc, char** argv) {
     }
 
     if (test_dir_info.posttest_exists) {
-        if (run_bash_script("posttest.sh") != SH_OK) {
+        if (run_bash_script("./posttest.sh") != SH_OK) {
             fprintf(stderr, "Running of posttest.sh failed.");
         }
     }
