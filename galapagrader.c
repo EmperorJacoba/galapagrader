@@ -972,7 +972,6 @@ void* runner_thread(void* args) {
         pack->pass_fail_specific_info = "Expected stdout/stderr does not match produced stdout/stderr.";
     }
 
-
     if (remove_directory_recursive(env_working_directory)) {
         fprintf(stderr, "There was an error cleaning up a "
                         "finished instance of the environment directory for %s", pack->test_directory);
