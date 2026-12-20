@@ -3,6 +3,13 @@
 
 #include "pipe_package.h"
 
+int pipe_package_init_nostdin(PipePackage* pipes) {
+    pipes->stdin_pipe[0] = pipes->stdin_pipe[1] = -1;
+    return
+        pipe(pipes->stdout_pipe) +
+        pipe(pipes->stderr_pipe);
+}
+
 int pipe_package_init(PipePackage* pipes)
 {
      return

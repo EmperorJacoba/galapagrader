@@ -9,6 +9,7 @@ typedef struct {
     int stdin_pipe[2];
 } PipePackage;
 
+int pipe_package_init_nostdin(PipePackage* pipes);
 int pipe_package_init(PipePackage*);
 int pipe_close_parent_controlled_fds(PipePackage* pipes);
 int pipe_close_child_controlled_fds(PipePackage* pipes);

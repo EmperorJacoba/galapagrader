@@ -7,8 +7,11 @@
 #include <string.h>
 #include <dirent.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include "junction.h"
 #include "pipe_package.h"
@@ -23,6 +26,8 @@
 #define TEXT_DNE (-1)
 #define NO_PTS_ASSIGNED (-1)
 #define DEFAULT_GROUP_ID (0)
+
+int local_runthrough = 0;
 
 char* get_last_child_dir_name(char* dir) {
     // want to get dir name for unique environment names as this is guaranteed to be unique
@@ -110,7 +115,7 @@ typedef struct {
     } group;
 
     int point_value;
-    int time_high;
+    long time_high;
     int timeout;
     Visibility visible;
 
@@ -162,7 +167,7 @@ int init_default_test_options(LoadedTestOptions* ops, char* test_dir_name) {
 
     ops->point_value = NO_PTS_ASSIGNED;
     ops->timeout = 20000;
-    ops->time_high = INT_MAX;
+    ops->time_high = LONG_MAX;
 
     ops->strict = 0;
     ops->display_diff = 1;
@@ -198,6 +203,8 @@ typedef struct {
     TestThreadError err;
     long err_info;
     pid_t child_process_id;
+    int thread_test_passed;
+    char* pass_fail_specific_info;
 } RunnerThreadPackage;
 
 typedef struct {
@@ -253,6 +260,9 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
         int c = getopt_long(argc, argv, "s:o:t:e:dh", options, &option_index);
         if (c == -1)
             break;
+
+        // args = running locally, not on gradescope
+        local_runthrough = 1;
 
         char* buf = NULL;
         size_t optlen = 0;
@@ -614,31 +624,168 @@ void cat_path_into_buffer(char* pathbuf, char* directory, char* file) {
     snprintf(pathbuf, PATH_MAX, "%s/%s", directory, file);
 }
 
-void exec_student_test(char* command, PipePackage* pipes) {
-    if (pipe_close_parent_controlled_fds(pipes) == -1) {
-        fprintf(stderr, "Error when closing parent-controlled pipes in subcommand %s", command);
-        perror("");
-    }
-
-    if (pipe_replace_stdfds(pipes) == -1) {
-        fprintf(stderr, "Fatal error when attempting to redirect output for subcommand %s", command);
-        perror("");
-    }
-
-    // note that this will print to student stderr if this happens
-    if (pipe_close_child_controlled_fds(pipes) == -1) {
-        fprintf(stderr, "Error when closing pipes in subcommand %s", command);
-        perror("");
-    }
-
-    // use runuser -u student
-
-
+void exec_student_test(char* command) {
     // https://stackoverflow.com/a/1511860 (remove need for path parsing nonsense)
-    execl("/bin/sh", "/bin/sh", "-c", "runuser -u student", command, NULL);
+    // add runuser on top
+    if (!local_runthrough) {
+        execlp("runuser", "runuser", "-u", "student", "--", "/bin/sh", "-c", command, NULL);
+    }
+    else {
+        // this is so that you don't have to run this as root (runuser requires root perms)
+        // if you've put in ANY cmd line args this will trigger because you don't need them in Gradescope
+        execlp("/bin/sh", "/bin/sh", "-c", command, NULL);
+    }
     fprintf(stderr, "Problem executing command %s with execl", command);
     perror("");
-    exit(-1);
+    _exit(-1);
+}
+
+typedef struct {
+    long timeout;
+    long time_high;
+    pid_t pid;
+} ThreadMonitoringArgs;
+
+// arg = ThreadMonitoringArgs
+void* student_proc_monitor_thread(void* arg) {
+    ThreadMonitoringArgs* monitoring = arg;
+
+    // my rationale for this: if there is no time high, then time high is automatically
+    // greater than timeout so this kicks in. if there is, but it's greater than timeout,
+    // then it's a garbage value and we can just ignore it.
+    if (monitoring->time_high > monitoring->timeout) {
+        monitoring->time_high = monitoring->timeout;
+    }
+
+    struct timespec inbetween_check_cycle_wait = {
+        .tv_sec = 0, .tv_nsec = 10 * 1000000 // wait 10 ms between checks to avoid checking too often (means timeout/time_high has a res of 10ms but don't tell anyone that teehee)
+    };
+
+    char pathbuf[64];
+    snprintf(pathbuf, sizeof(pathbuf), "/proc/%d/stat", monitoring->pid);
+
+    double d_timeout = (double)monitoring->timeout / 1000.0;
+    double d_time_high = (double)monitoring->time_high / 1000.0;
+
+    // utime and stime measure CPU time which is the most relevant for this specific case
+    unsigned long utime = 0, stime = 0;
+    while (1) {
+        // reading is expensive, yes, but it doubles as a validity check
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+        FILE* pid_stat_fp = fopen(pathbuf, "r");
+        if (pid_stat_fp == NULL) {
+            // lmao the process already finished so our work here is done
+            return NULL;
+        }
+
+        // skip some funkier ids in /proc/id/stat (no i will not pretend to understand this fully)
+        fscanf(pid_stat_fp, "%*d (%*[^)]) ");
+
+        // Skip fields 3 through 13 in /proc/id/stat to reach field 14 (utime) and 15 (stime)
+        if (fscanf(pid_stat_fp, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &utime, &stime) != 2) {
+            // if we get here then the process was reaped inbetween fopen and reading
+            fclose(pid_stat_fp);
+            return NULL;
+        }
+
+        double total_cpu_time = (double)(utime+stime) / (double)sysconf(_SC_CLK_TCK);
+
+        if (total_cpu_time >= d_timeout) {
+            monitoring->timeout = -1;
+
+            if (kill(monitoring->pid, SIGKILL) != 0) {
+                fprintf(stderr, "Failed to kill timed out program with pid %d.\n", monitoring->pid);
+                perror("");
+            }
+
+            fclose(pid_stat_fp);
+            pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+            return NULL;
+        }
+
+        if (monitoring->time_high != -1 && total_cpu_time >= d_time_high) {
+            monitoring->time_high = -1;
+        }
+
+        // In case fscanf isn't able to read this before the pid closes, then we need to check this next
+        // cycle. Obviously we aren't going to have 9 quintillion cpu cycles so I think this is a good sentinel.
+        fclose(pid_stat_fp);
+
+        pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+
+        // wait here to avoid checking too often and blocking up all the other threads
+        nanosleep(&inbetween_check_cycle_wait, NULL);
+    }
+}
+
+// 1 if no match, 0 if match
+int compare_two_files(FILE* file_expected, FILE* file_actual, int strict) {
+    if (file_expected == NULL) {
+        return 0;
+    }
+
+    if (file_actual == NULL) {
+        return 1;
+    }
+
+    char* e_line = NULL, *a_line = NULL;
+    size_t e_bytes = 0, a_bytes = 0;
+
+    int ret = 0;
+    while (1) {
+        ssize_t len_e = getline(&e_line, &e_bytes, file_expected);
+        ssize_t len_a = getline(&a_line, &a_bytes, file_actual);
+
+        // both are done at same time means they are the same
+        if (len_a == -1 && len_e == -1) break;
+        if (len_a == -1 || len_e == -1) {
+            ret = 1;
+            break;
+        }
+
+        char* e_ptr = e_line, *a_ptr = a_line;
+        while (1) {
+            // not strict means we don't care about spaces
+            while (!strict && isspace((unsigned char)*e_ptr)) {
+                e_ptr++;
+            }
+            while (!strict && isspace((unsigned char)*a_ptr)) {
+                a_ptr++;
+            }
+
+            if (*a_ptr == '\0' || *e_ptr == '\0') {
+                // one line hit \0 but the other didn't
+                if (*a_ptr != *e_ptr) {
+                    ret = 1;
+                }
+                break;
+            }
+
+            char a, e;
+
+            // not strict also means we don't care about capitalization
+            if (strict) {
+                a = *a_ptr;
+                e = *e_ptr;
+            }
+            else {
+                a = tolower((unsigned char)*a_ptr);
+                e = tolower((unsigned char)*e_ptr);
+            }
+            if (a != e) {
+                ret = 1;
+                break;
+            }
+
+            a_ptr++;
+            e_ptr++;
+        }
+
+        if (ret) break;
+    }
+    free(e_line);
+    free(a_line);
+    return ret;
 }
 
 void* runner_thread(void* args) {
@@ -708,15 +855,6 @@ void* runner_thread(void* args) {
 
     pthread_mutex_unlock(pack->tester_mutex);
 
-    PipePackage pipes;
-
-    if (pipe_package_init(&pipes)) {
-        fprintf(stderr, "Error setting up pipes for test '%s'\n", pack->test_directory);
-        perror("");
-        pthread_barrier_wait(pack->barrier);
-        return NULL;
-    }
-
     cat_path_into_buffer(pathbuf, pack->envs_parent_directory, get_last_child_dir_name(pack->test_directory));
 
     // dup this here for clarity and so we can clean up this directory later
@@ -733,6 +871,7 @@ void* runner_thread(void* args) {
     if (mkdir(env_working_directory, 0700) == -1) {
         fprintf(stderr, "Could not make environment directory for %s\n", pack->test_directory);
         perror("");
+        free(env_working_directory);
         pthread_barrier_wait(pack->barrier);
         return NULL;
     }
@@ -742,24 +881,109 @@ void* runner_thread(void* args) {
         copy_directory("test_package/", env_working_directory);
     }
 
+    copy_directory("environment/", env_working_directory);
+
+    cat_path_into_buffer(pathbuf, pack->test_directory, "__temp/");
+    char* temp_dir = strdup(pathbuf);
+    if (mkdir(temp_dir, 0700) == -1) {
+        fprintf(stderr, "Could not make temp writing directory for %s\n", pack->test_directory);
+        perror("");
+        pthread_barrier_wait(pack->barrier);
+        return NULL;
+    }
 
     // note that this only copies THIS thread and not all the other ones running (thank god...)
     pid_t child_id = fork();
 
     if (child_id == 0) {
-        chdir(pathbuf);
-        exec_student_test(command_txt, &pipes);
+        cat_path_into_buffer(pathbuf, pack->test_directory, "stdin");
+
+        // do this here because stdin is special in this case (comes from file instead of export)
+        // also we don't care about what stdin is all that much atp, we only care about output
+        if (access(pathbuf, F_OK) == 0) {
+            int stdin_fd = open(pathbuf, O_RDONLY);
+            dup2(stdin_fd, STDIN_FILENO);
+            close(stdin_fd);
+        }
+
+        cat_path_into_buffer(pathbuf, temp_dir, "stdout");
+        int stdout_fd = open(pathbuf, O_CREAT | O_WRONLY, 0700);
+
+        dup2(stdout_fd, STDOUT_FILENO);
+        close(stdout_fd);
+
+        cat_path_into_buffer(pathbuf, temp_dir, "stderr");
+        int stderr_fd = open(pathbuf, O_CREAT | O_WRONLY, 0700);
+
+        dup2(stderr_fd, STDERR_FILENO);
+        close(stderr_fd);
+
+        if (chdir(env_working_directory)) {
+            fprintf(stderr, "Error changing to environment working directory for test '%s'", pack->test_directory);
+            exit(1);
+        }
+
+        exec_student_test(command_txt);
     }
     free(command_txt);
 
-    if (pipe_close_child_controlled_fds(&pipes) == -1) {
-        fprintf(stderr, "Error closing child pipes in parent for test '%s'\n", pack->test_directory);
-        perror("");
+    pthread_t monitor_tid;
+    ThreadMonitoringArgs monitoring_args = {
+        .timeout = ops->timeout,
+        .time_high = ops->time_high,
+        .pid = child_id
+    };
+    pthread_create(&monitor_tid, NULL, student_proc_monitor_thread, &monitoring_args);
+
+    int status = 0;
+    waitpid(child_id, &status, 0);
+
+    pthread_cancel(monitor_tid);
+    pthread_join(monitor_tid, NULL);
+
+    // -1 means that it exceeded this.
+    if (monitoring_args.timeout == -1) {
+        pack->thread_test_passed = 0;
+        pack->pass_fail_specific_info = "Program timed out.";
+    }
+    else if (monitoring_args.time_high == -1) {
+        pack->thread_test_passed = 0;
+        pack->pass_fail_specific_info = "Program did not mean runtime expectation.";
     }
 
-    if (remove_directory_recursive(env_working_directory)) {
-        fprintf(stderr, "There was an error cleaning up a finished instance of the environment directory for %s", pack->test_directory);
+    cat_path_into_buffer(pathbuf, pack->test_directory, "stderr");
+    FILE* expected_stderr = fopen(pathbuf, "r");
+    cat_path_into_buffer(pathbuf, pack->test_directory, "__temp/stderr");
+    FILE* real_stderr = fopen(pathbuf, "r");
+
+    cat_path_into_buffer(pathbuf, pack->test_directory, "stdout");
+    FILE* expected_stdout = fopen(pathbuf, "r");
+    cat_path_into_buffer(pathbuf, pack->test_directory, "__temp/stdout");
+    FILE* real_stdout = fopen(pathbuf, "r+"); // r+ because we are going to add to this later
+
+    int stderr_comp = compare_two_files(expected_stderr, real_stderr, ops->strict);
+    int stdout_comp = compare_two_files(expected_stdout, real_stdout, ops->strict);
+    fclose(expected_stderr);
+    fclose(real_stderr);
+    fclose(expected_stdout);
+
+    if (stderr_comp + stdout_comp != 0) {
+        pack->thread_test_passed = 0;
+        pack->pass_fail_specific_info = "Expected stdout/stderr does not match produced stdout/stderr.";
     }
+
+
+    if (remove_directory_recursive(env_working_directory)) {
+        fprintf(stderr, "There was an error cleaning up a "
+                        "finished instance of the environment directory for %s", pack->test_directory);
+    }
+
+    if (remove_directory_recursive(temp_dir)) {
+        fprintf(stderr, "There was an error cleaning up a finished instance of "
+                        "the temp storage directory for %s", pack->test_directory);
+    }
+
+    free(temp_dir);
     free(env_working_directory);
 
     pthread_barrier_wait(pack->barrier);
@@ -916,6 +1140,8 @@ int main(int argc, char** argv) {
         threads[i].err = OK;
         threads[i].target_running_group = &working_group;
         threads[i].envs_parent_directory = ops->env_dir;
+        threads[i].thread_test_passed = 1;
+        threads[i].pass_fail_specific_info = "";
         // calloc b/c there may be an early return that causes the main thread to try to free garbage ptrs
         // options is initted here because the main thread must free it post-thread. it must persist past the end of
         // a thread's life for error handling (and I'd prefer to malloc/dealloc in the same level if possible)
