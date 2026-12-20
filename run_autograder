@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+
+cd /autograder/source || (echo "/autograder/source does not exist!"; exit 1)
+
+# in case user forgot to do this themselvess
+chmod +x *.sh
+
+./galapagrader

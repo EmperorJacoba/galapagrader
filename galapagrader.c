@@ -1372,7 +1372,7 @@ int main(int argc, char** argv) {
         cleanup_runner_thread(&threads[i]);
     }
 
-    // yes gotos are bad but are okay for cleanup stuff like this from what i've read
+    // yes gotos are bad, but they are okay for cleanup stuff like this from what i've read
     main_cleanup:
 
     if (test_dir_info.posttest_exists) {

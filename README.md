@@ -118,12 +118,12 @@ Example:
 
 | Option                        | Description                                                                                                                                                                                                                                                                                                                                          | Usage                                    | Default                                |
 |-------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------|----------------------------------------|
-| `--output-dir`<br>`-o`        | The directory to output the test assets to. `galapagrader_test_creator` will create a subdirectory in the expected `galapagrader` form `test_<number>_<name>`                                                                                                                                                                                        | `--output-dir /home/emperor/tests/lab17` | `./` (working directory)               |
+| `--output-dir`<br>`-o`        | The directory to output the test assets to. `galapagrader_test_creator` will create a subdirectory in the form `test_<number>_<name>`                                                                                                                                                                                                                | `--output-dir /home/emperor/tests/lab17` | `./` (working directory)               |
 | `--name`<br>`-n`              | Set the name of the test. This will be present in the output test directory name and in `options`.                                                                                                                                                                                                                                                   | `--name "My Test"`                       | `DefaultName<number>`                  |
+| `--test-number` <br> `-t`     | The test number written in the output directory name                                                                                                                                                                                                                                                                                                 | `-t 3`                                   | Random value between 0 and 999         |
 | `--c-buffer-override`<br>`-b` | Inserts the command `stdbuf -o0` before your process arguments (will not appear in `command`). This is to circumvent C pipe buffering behavior that prevents quick, reliable `stdout` to the console through `galapagrader_test_creator`. This will need to be explicitly disabled when attempting to read the output from a non C-buffered program. | `-b no`<br>`-b yes`                      | `yes` (assumes C programs are default) |
 | `--help`<br>`-h`              | Print help menu and exit                                                                                                                                                                                                                                                                                                                             | `-h`                                     |                                        |
 | `--version`<br>`-v`           | Print the `galapagrader_test_creator` version number and exit                                                                                                                                                                                                                                                                                        | `-v`                                     |                                        |
-| `--test-number` <br> `-t`     | The test number written in the output directory name                                                                                                                                                                                                                                                                                                 | `-t 3`                                   | Random value between 0 and 999         |
 
 ## Test Environment, Setup, Teardown
 
@@ -161,17 +161,6 @@ You should check for required files here to notify your students if there are fi
 This is where you should cleanly tear down anything that is necessary to be torn down. 
 This script will also be run inside the `/autograder/source`/`--submission-dir` directory.
 
-## Underlying Galapagrader Testing Flow
-
-1. Load student submission into `environment/`
-2. Run pretest.sh 
-3. Duplicate `environment/` with assets in `test_package/` to temporary directories for tests to run inside of
-4. Run tests (signaled with `test_`) inside their own separate `environment/`s 
-5. Clean up `environment/` directories 
-6. Run posttest.sh 
-7. Generate `results.json` for Gradescope
-
-
 ## Running from the command line (not within Gradescope)
 
 If you want to run this locally for testing purposes, you can set the input student code and output results directory as needed.
@@ -195,20 +184,27 @@ Galapagrader will immediately change this directory to its working directory upo
 
 **DO NOT RUN GALAPAGRADER WITH COMMAND LINE ARGUMENTS IN GRADESCOPE!** Programs will be executed as root if so.
 
+## Underlying Galapagrader Testing Flow
+
+1. Load student submission into `environment/`
+2. Run pretest.sh
+3. Duplicate `environment/` with assets in `test_package/` to temporary directories for tests to run inside of
+4. Run tests (signaled with `test_`) inside their own separate `environment/`s
+5. Clean up `environment/` directories
+6. Run posttest.sh
+7. Generate `results.json` for Gradescope
+
 ## Overall grader structure and usage
 
-To create your test suite, use `./galapagrader --generate-from <your_directory> --name <name>` to create a new test suite, 
-optionally with `--zip` to automatically zip the grader for use with Gradescope. This will create a directory/zip file
-with `galapagrader` and required Gradescope files with `pretest.sh`, `posttest.sh`, `test_` named directories, and your
-`environment/` coming from `<your_directory>`.
+A test suite/package structure should be formatted as such. 
 
 ```
 my_test_package/
-├── galapagrader
-├── run_autograder (galapagrader provided)
-├── setup.sh (galapagrader provided)
-├── pretest.sh
-├── posttest.sh
+├── galapagrader              (compiled)
+├── run_autograder            (galapagrader provided)
+├── setup.sh                  (galapagrader provided)
+├── pretest.sh                (optional shell script)
+├── posttest.sh               (optional shell script)
 ├── test_1_your_name_here/
 |   └── (your files)
 ├── test_2_your_name_here/
@@ -217,13 +213,40 @@ my_test_package/
     └── (your files)
 ```
 
+To compile `galapagrader`, use the provided `CMakeLists.txt` file with CMake for best results.
+
+In the root directory of the repository:
+```bash
+cmake -S . -B build
+cmake --build build
+
+# run the outputs
+./build/galapagrader
+./build/galapagrader_test_creator
+```
+
+To construct your test suite (shell, in the root directory of the repository, assuming `galapagrader` compiled under `build` folder)
+```bash
+mkdir my_test_package
+cp run_autograder setup.sh build/galapagrader my_test_package/
+
+cd my_test_package
+mkdir test_1_mytest/
+# make your tests!
+
+mkdir environment/
+# make your environment!
+
+touch pretest.sh
+echo "gcc -Wall environment/my_student_file.c -o epidemic" > pretest.sh
+
+zip autograder.zip ./* 
+```
+
 Zip up the files within `my_test_package` or used the generated zip with `--zip` and upload to Gradescope.  
 
-### personal (testing) notes
+## Contribution notes:
+
+Gradescope documentation can be found here:
+https://gradescope-autograders.readthedocs.io/en/latest/specs/
 https://gradescope-autograders.readthedocs.io/en/latest/best_practices/
-- handle exceptions
-- capture compiler errors and give to students
-- Ensure that a results.json file is written out in some way even if the autograder fails
-- don't run student as root
-- provide message for missing files/directories
-- switch to using shell (bash) to run scripts - research this
