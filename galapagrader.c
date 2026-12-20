@@ -7,11 +7,12 @@
 #include <string.h>
 #include <dirent.h>
 #include <limits.h>
-#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <pwd.h>
+#include <time.h>
 
 #include "junction.h"
 #include "pipe_package.h"
@@ -23,7 +24,6 @@
 #define POSTTEST_NAME "posttest.sh"
 #define ENVIRONMENT_NAME "environment"
 
-#define TEXT_DNE (-1)
 #define NO_PTS_ASSIGNED (-1)
 #define DEFAULT_GROUP_ID (0)
 
@@ -41,12 +41,11 @@ int run_bash_script(char* script_name) {
     int err = system(script_name);
     if (err == -1) {
         fprintf(stderr, "%s failed to run.", script_name);
-        perror("");
         return SH_RUN_FAILURE;
     }
 
     if (!WIFEXITED(err)) {
-        perror("pretest.sh failed to exit correctly; may have encountered an error or have been terminated.");
+        fprintf(stderr, "%s failed to exit correctly; may have encountered an error or have been terminated.", script_name);
         return SH_EXIT_FAILURE;
     }
 
@@ -74,7 +73,7 @@ char* get_last_child_dir_name(char* dir) {
 int copy_directory(char* src_with_trailing_slash, char* dest) {
     // on a time crunch & the code i have found for natively copying a directory is insanely long & resource intensive
     // thus use unix default cp command
-    const char cp_command[] = "cp -r %s* %s";
+    const char cp_command[] = "cp -r '%s'* %s";
     // max len possible command = path maximums for two paths + the size of the command itself
     long command_max_size = PATH_MAX * 2 + sizeof(cp_command);
     char env_copy_command_buf[command_max_size];
@@ -83,12 +82,14 @@ int copy_directory(char* src_with_trailing_slash, char* dest) {
     return system(env_copy_command_buf);
 }
 
+// more convienient on a time crunch to use shell version of this for recursiveness
 int remove_directory_recursive(char* directory) {
+    // :)
     if (strcmp(directory, "/") == 0) {
         fprintf(stderr,"WOahhhhh, hold on there pardner! We don' delete root directorees 'round these parts\n");
         return -1;
     }
-    const char rm_command[] = "rm -rf %s";
+    const char rm_command[] = "rm -rf '%s'";
     long command_max_size = PATH_MAX + sizeof(rm_command);
     char rm_command_buf[command_max_size];
 
@@ -97,6 +98,10 @@ int remove_directory_recursive(char* directory) {
 }
 
 int copy_file_contents_to_another(FILE* receiver, FILE* source) {
+    if (receiver == NULL || source == NULL) {
+        return 1;
+    }
+
     ssize_t source_bytes;
     char buf[JUNCTION_BUFFER_SIZE]; // 8192
     while ((source_bytes = fread(buf, 1, sizeof(buf), source)) > 0) {
@@ -274,8 +279,8 @@ ProgramOptions* init_default_program_options() {
 
     // strs are duped here instead of static so that if the same arg is passed in/processed twice
     // there will be a valid ptr to free
-    prog->submission_dir = strdup("/autograder/submission");
-    prog->result_dir = strdup("/autograder/results");
+    prog->submission_dir = strdup("/autograder/submission/");
+    prog->result_dir = strdup("/autograder/results/");
     prog->env_dir = strdup("/galapagrader/environments/");
     prog->tests_dir = strdup(".");
     prog->display_results = 0;
@@ -298,7 +303,7 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
 
     while (1) {
         int option_index;
-        int c = getopt_long(argc, argv, "s:o:t:e:dh", options, &option_index);
+        int c = getopt_long(argc, argv, "s:o:t:e:dhv", options, &option_index);
         if (c == -1)
             break;
 
@@ -317,7 +322,9 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
         switch (c) {
             case 's':
                 free(prog->submission_dir);
-                if (buf[optlen - 1] != '/') {
+                // optlen should be > 0 however this is a sanity check to make sure that optlen-1 does not segfault
+                // we need to append / here for wildcard expansion when copying (very volatile, i know -_-)
+                if (optlen > 0 && buf[optlen - 1] != '/') {
                     buf[optlen] = '/';
                     buf[optlen + 1] = '\0';
                 }
@@ -340,7 +347,13 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
                 break;
             case 'h':
                 printf("%s [-s|--submission-dir </your/student/code/directory>] "
-                       "[-o|--result-dir </your/results/directory>] [-d|--display-results] [-h|--help]\n",
+                       "[-o|--result-dir </your/results/directory>] "
+                       "[-d|--display-results] "
+                       "[-t|--tests-dir] "
+                       "[-e|--environment-dir] "
+                       "[-h|--help] "
+                       "[-v|--version]"
+                       "\n",
                        argv[0]);
                 free_program_options(prog);
                 exit(0);
@@ -364,6 +377,11 @@ typedef struct {
     char posttest_exists;
     char environment_exists;
 } TestDirectoryInformation;
+
+void init_test_directory_information(TestDirectoryInformation* tdi) {
+    tdi->dir_count = 0;
+    tdi->pretest_exists = tdi->posttest_exists = tdi->environment_exists = 0;
+}
 
 typedef struct {
     char** found_test_directories;
@@ -421,12 +439,13 @@ int check_for_test_directory(char* dir_name, WorkingDirectoryData* dir_data) {
         // simple way to expand dir capacity
         if (dir_data->dir_capacity == dir_data->current_dir_pos) {
             dir_data->dir_capacity *= 2;
-            dir_data->found_test_directories = realloc(dir_data->found_test_directories, sizeof(char*) * dir_data->dir_capacity);
-            if (dir_data->found_test_directories == NULL) {
+            char** new_test_dirs = realloc(dir_data->found_test_directories, sizeof(char*) * dir_data->dir_capacity);
+            if (new_test_dirs == NULL) {
                 perror("realloc");
                 free(dir_data->found_test_directories);
                 return 1;
             }
+            dir_data->found_test_directories = new_test_dirs;
         }
     }
     return 0;
@@ -434,6 +453,11 @@ int check_for_test_directory(char* dir_name, WorkingDirectoryData* dir_data) {
 
 // Gives all test_ named directories with absolute path and other checks about the directory containing tests.
 char** get_test_directories(char* directory, TestDirectoryInformation* directory_information) {
+    if (directory_information == NULL) {
+        fprintf(stderr, "Bad directory information ptr (get_test_directories)");
+        return NULL;
+    }
+
     DIR* dir = opendir(directory);
     if (dir == NULL) {
         perror("Could not open target directory (opendir)");
@@ -460,9 +484,6 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
     while ((dp = readdir(dir)) != NULL) {
         // note: if this ever needs to be ported to not linux (ew), this will need to be changed
         // dp->d_type is not supported on all systems for some reason
-
-        char cwd[PATH_MAX];
-        getcwd(cwd, sizeof(cwd));
 
         if (dp->d_type == DT_REG) {
             if (strcmp(dp->d_name, PRETEST_NAME) == 0) {
@@ -493,9 +514,7 @@ char** get_test_directories(char* directory, TestDirectoryInformation* directory
         goto td_cleanup;
     }
 
-    if (directory_information != NULL) {
-        directory_information->dir_count = dir_data.current_dir_pos;
-    }
+    directory_information->dir_count = dir_data.current_dir_pos;
 
     td_cleanup:
 
@@ -513,14 +532,14 @@ void set_token_in_struct(LoadedTestOptions* ops, OptionIdentifier id, char* str)
         case TIMEOUT:
             // Timeout = 0 is still bad so atoi conversion is not an issue here
             if ((ops->timeout = atoi(str)) == 0) {
-                printf("Bad timeout value given: '%s'", str);
+                printf("Bad timeout value given: '%s'\n", str);
                 ops->timeout = 20000;
             }
             return;
         case TIME_HIGH:
             if ((ops->time_high = atoi(str)) == 0) {
-                printf("Bad time_expectation_high given: '%s'", str);
-                ops->time_high = INT_MAX;
+                printf("Bad time_expectation_high given: '%s\n'", str);
+                ops->time_high = LONG_MAX;
             }
             return;
         case STRICT:
@@ -539,7 +558,8 @@ void set_token_in_struct(LoadedTestOptions* ops, OptionIdentifier id, char* str)
                 ops->visible = PUBLISH;
             }
             return;
-        case SUCCESS_TEXT:
+
+            case SUCCESS_TEXT:
             free(ops->success_text);
             ops->success_text = strdup(str);
             return;
@@ -557,14 +577,15 @@ void set_token_in_struct(LoadedTestOptions* ops, OptionIdentifier id, char* str)
                 ops->display_stdout = 0;
             }
             return;
-        case VALUE:
+        case VALUE: { // shut up clang-tidy
             // Use strtol here because 0 is a distinct possibility however we still need to check for errors
-            char* check;
-            ops->point_value = (int)strtol(str, &check, 0);
-            if (*check != '\0') {
-                printf("Bad point value given: 's'", str);
+            char* check = NULL;
+            ops->point_value = (int)strtol(str, &check, 10);
+            if (*check != '\0' || ops->point_value < 0) {
+                printf("Bad point value given: '%s'\n", str);
             }
             return;
+        }
         case NAME:
             free(ops->name);
             ops->name = strdup(str);
@@ -582,7 +603,7 @@ void set_token_in_struct(LoadedTestOptions* ops, OptionIdentifier id, char* str)
             ops->post_copy_files = strdup(str);
             return;
         default:
-            printf("Unrecognized processed token: %d", id);
+            printf("Unrecognized processed token: %d\n", id);
     }
 }
 
@@ -842,7 +863,6 @@ void* runner_thread(void* args) {
     // check command first as we really shouldn't waste time on a test if nothing is there
     if ((command_file = fopen(pathbuf, "r")) == NULL) {
         pack->err = NO_COMMAND;
-        perror("");
         pthread_barrier_wait(pack->barrier);
         return NULL;
     }
@@ -857,6 +877,8 @@ void* runner_thread(void* args) {
     if (command_len == -1) {
         fprintf(stderr, "Problem parsing command in test directory '%s'", pack->test_directory);
         pack->err = NO_COMMAND;
+        free(command_file);
+        free(command_txt);
         pthread_barrier_wait(pack->barrier);
         return NULL;
     }
@@ -890,9 +912,9 @@ void* runner_thread(void* args) {
 
     // wait FIRST because group id will still be the ptr string here at first
     // we need to make sure the main thread has directed us to run our tests
-    do {
+    while (*(pack->target_running_group) != ops->group.group_id) {
         pthread_cond_wait(pack->tester_cond, pack->tester_mutex);
-    } while (*(pack->target_running_group) != ops->group.group_id);
+    }
 
     pthread_mutex_unlock(pack->tester_mutex);
 
@@ -917,8 +939,20 @@ void* runner_thread(void* args) {
         return NULL;
     }
 
+    // needs to give rwx rights to student to run code later
+    // note: does not have to be freed. yippee!!
+    struct passwd* user = getpwnam("student");
+    if (chown(env_working_directory, user->pw_uid, -1) == -1) {
+        fprintf(stderr, "Could not give access rights to the student for environment directory %s", env_working_directory);
+        perror("");
+        free(env_working_directory);
+        pthread_barrier_wait(pack->barrier);
+        return NULL;
+    }
+
     // if user provided a test package, copy all the files now
-    if (access("test_package/", F_OK) == 0) {
+    cat_path_into_buffer(pathbuf, pack->test_directory, "test_package/");
+    if (access(pathbuf, F_OK) == 0) {
         copy_directory("test_package/", env_working_directory);
     }
 
@@ -927,8 +961,12 @@ void* runner_thread(void* args) {
     cat_path_into_buffer(pathbuf, pack->test_directory, "__temp/");
     char* temp_dir = strdup(pathbuf);
     if (mkdir(temp_dir, 0700) == -1) {
-        fprintf(stderr, "Could not make temp writing directory for %s\n", pack->test_directory);
+        fprintf(stderr, "Could not make temp writing directory for test %s\n", pack->test_directory);
         perror("");
+
+        free(temp_dir);
+        free(env_working_directory);
+
         pthread_barrier_wait(pack->barrier);
         return NULL;
     }
@@ -936,6 +974,12 @@ void* runner_thread(void* args) {
     // note that this only copies THIS thread and not all the other ones running (thank god...)
     pid_t child_id = fork();
 
+    if (child_id == -1) {
+        fprintf(stderr, "Could not fork into student process for test %s\n", pack->test_directory);
+        perror("");
+        pthread_barrier_wait(pack->barrier);
+        return NULL;
+    }
     if (child_id == 0) {
         cat_path_into_buffer(pathbuf, pack->test_directory, "stdin");
 
@@ -961,7 +1005,8 @@ void* runner_thread(void* args) {
 
         if (chdir(env_working_directory)) {
             fprintf(stderr, "Error changing to environment working directory for test '%s'", pack->test_directory);
-            exit(1);
+            // _exit in child process to avoid flushing dupped bufs
+            _exit(1);
         }
 
         exec_student_test(command_txt);
@@ -979,6 +1024,27 @@ void* runner_thread(void* args) {
     int status = 0;
     waitpid(child_id, &status, 0);
 
+    if (WIFEXITED(status) == 0) {
+        // most likely caused by a timeout, however if bash fails to catch the segfault then
+        // maybe it could fail that way?
+        pack->thread_test_passed = 0;
+        pack->pass_fail_specific_info = "Program did not exit normally.";
+    }
+
+    cat_path_into_buffer(pathbuf, pack->test_directory, "exit_code");
+    if (access(pathbuf, F_OK) == 0) {
+        FILE* exit_file = fopen(pathbuf, "r");
+
+        int exit_code;
+        if (fscanf(exit_file, "%d", &exit_code) != 1) {
+            fprintf(stderr, "Invalid exit code read. Ignoring exit code check for test %s", pack->test_directory);
+        }
+        else if (exit_code != WEXITSTATUS(status)) {
+            pack->thread_test_passed = 0;
+            pack->pass_fail_specific_info = "Exit code did not match expected exit code.";
+        }
+    }
+
     pthread_cancel(monitor_tid);
     pthread_join(monitor_tid, NULL);
 
@@ -989,7 +1055,7 @@ void* runner_thread(void* args) {
     }
     else if (monitoring_args.time_high == -1) {
         pack->thread_test_passed = 0;
-        pack->pass_fail_specific_info = "Program did not mean runtime expectation.";
+        pack->pass_fail_specific_info = "Program did not meet runtime expectation.";
     }
 
     cat_path_into_buffer(pathbuf, pack->test_directory, "stderr");
@@ -1005,20 +1071,26 @@ void* runner_thread(void* args) {
     int stderr_comp = compare_two_files(expected_stderr, real_stderr, ops->strict);
     int stdout_comp = compare_two_files(expected_stdout, real_stdout, ops->strict);
 
-    if (fseek(real_stdout, 0L, SEEK_END) != 0) {
+    if (
+        real_stdout != NULL &&
+        real_stderr != NULL &&
+        fseek(real_stdout, 0L, SEEK_END) == 0 &&
+        fseek(real_stderr, 0L, SEEK_SET) == 0
+        )
+    {
         fprintf(real_stdout, "\n-----STDERR-----\n");
         copy_file_contents_to_another(real_stdout, real_stderr);
     }
-    fclose(real_stderr);
+    if (real_stdout != NULL) fclose(real_stderr);
 
     cat_path_into_buffer(pathbuf, pack->test_directory, "extra.sh");
     if (access(pathbuf, F_OK) == 0) {
         // we want to run this in environment/ but keep the main process here
         // put log in file in environment for us to pick up later
-        char extra_cmd_template[] = "cd %s; ./extra.sh > __extra_stdout 2>&1";
+        char extra_cmd_template[] = "cd '%s'; bash '%s' > __extra_stdout 2>&1";
         long command_size = (long)strlen(env_working_directory) + sizeof(extra_cmd_template);
         char real_command_buf[command_size];
-        snprintf(real_command_buf, command_size, extra_cmd_template, env_working_directory);
+        snprintf(real_command_buf, command_size, extra_cmd_template, env_working_directory, pathbuf);
 
         if (run_bash_script(real_command_buf) != SH_OK) {
             pack->thread_test_passed = 0;
@@ -1038,11 +1110,11 @@ void* runner_thread(void* args) {
         pack->pass_fail_specific_info = "Expected stdout/stderr does not match produced stdout/stderr.";
 
         if (ops->display_diff) {
-            if (expected_stdout != NULL && fseek(expected_stdout, 0L, SEEK_SET)) {
+            if (expected_stdout != NULL && fseek(expected_stdout, 0L, SEEK_SET) == 0) {
                 fprintf(real_stdout, "\n-----EXPECTED STDOUT-----\n");
                 copy_file_contents_to_another(real_stdout, expected_stdout);
             }
-            if (expected_stderr != NULL && fseek(expected_stderr, 0L, SEEK_SET)) {
+            if (expected_stderr != NULL && fseek(expected_stderr, 0L, SEEK_SET) == 0) {
                 fprintf(real_stdout, "\n-----EXPECTED STDERR-----\n");
                 copy_file_contents_to_another(real_stdout, expected_stderr);
             }
@@ -1100,10 +1172,15 @@ void print_results() {
 }
 
 int main(int argc, char** argv) {
+    ProgramOptions* ops = parse_cmd_line_args(argc, argv);
+
+    if (chdir(ops->tests_dir)) {
+        perror("Could not change to work in testing directory.");
+        return 1;
+    }
+
     // for easy cleanup
     int exit_status = 0;
-
-    ProgramOptions* ops = parse_cmd_line_args(argc, argv);
 
     // all ptr nonsense is initted here to make cleanup on error easier
     // also means many stackable things are on heap. oh well
@@ -1114,6 +1191,7 @@ int main(int argc, char** argv) {
 
     char** target_test_directories;
     TestDirectoryInformation test_dir_info;
+    init_test_directory_information(&test_dir_info);
 
     int num_tests = 0;
 
@@ -1207,7 +1285,8 @@ int main(int argc, char** argv) {
 
     // this is the max number of groups that will exist. can definitely make this a dynamic array but i prefer
     // the tradeoff of memory for CPU here b/c GroupNameInfo is literally two fields
-    thread_test_groups = malloc(sizeof(GroupNameInfo) * num_tests);
+    // + 1 is for the default group in case every test is given an explicit group
+    thread_test_groups = malloc(sizeof(GroupNameInfo) * (num_tests + 1));
     thread_test_groups[DEFAULT_GROUP_ID].thread_count = 0;
 
     // just some random crap here that no one will ever put in a text file
@@ -1224,14 +1303,15 @@ int main(int argc, char** argv) {
 
                 // test is aborted (it returned NULL), so let's clean it up
                 cleanup_runner_thread(&threads[i]);
-                break;
+                continue;
             case SYSTEM_ERROR:
                 printf("Thread with directory %s ran into a system error. Test has been cancelled.\n", threads[i].test_directory);
                 cleanup_runner_thread(&threads[i]);
-                break;
+                continue;
             case BAD_TEST_DIR_NAME:
                 printf("Thread with directory %s could not identify its test number. Test has been cancelled.\n", threads[i].test_directory);
                 cleanup_runner_thread(&threads[i]);
+                continue;
             default:
                 break;
         }
@@ -1292,14 +1372,14 @@ int main(int argc, char** argv) {
         cleanup_runner_thread(&threads[i]);
     }
 
+    // yes gotos are bad but are okay for cleanup stuff like this from what i've read
+    main_cleanup:
+
     if (test_dir_info.posttest_exists) {
         if (run_bash_script("./posttest.sh") != SH_OK) {
             fprintf(stderr, "Running of posttest.sh failed.");
         }
     }
-
-    // yes gotos are bad but are okay for cleanup stuff like this from what i've read
-    main_cleanup:
 
     free_char_doubleptr(target_test_directories, num_tests);
     free(target_test_directories);
