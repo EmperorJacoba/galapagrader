@@ -239,7 +239,7 @@ mkdir environment/
 touch pretest.sh
 echo "gcc -Wall environment/my_student_file.c -o epidemic" > pretest.sh
 
-zip autograder.zip ./* 
+zip -r autograder.zip ./* 
 ```
 
 Zip up the files within `my_test_package` or used the generated zip with `--zip` and upload to Gradescope.  
