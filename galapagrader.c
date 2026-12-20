@@ -27,6 +27,11 @@
 #define NO_PTS_ASSIGNED (-1)
 #define DEFAULT_GROUP_ID (0)
 
+#define STUDENT_PROGRAM_STDOUT_NAME "__student_stdout"
+#define STUDENT_PROGRAM_STDERR_NAME "__student_stderr"
+#define TESTER_EXTRA_SH_STDOUT_ERR_NAME "__tester_extra_std"
+#define TESTER_PRETEST_SH_STDOUT_ERR_NAME "__pretest_sh_std"
+
 int local_runthrough = 0;
 
 typedef enum {
@@ -103,7 +108,7 @@ int copy_file_contents_to_another(FILE* receiver, FILE* source) {
     }
 
     ssize_t source_bytes;
-    char buf[JUNCTION_BUFFER_SIZE]; // 8192
+    char buf[DEFAULT_BUFFER_SIZE]; // 8192
     while ((source_bytes = fread(buf, 1, sizeof(buf), source)) > 0) {
         size_t dest_bytes = fwrite(buf, 1, source_bytes, receiver);
         if (dest_bytes < source_bytes) {
@@ -129,6 +134,20 @@ typedef enum {
     PUBLISH
 } Visibility;
 
+char* visibility_to_str(Visibility vis) {
+    switch (vis) {
+        case NO:
+            return "hidden";
+        case DUE_DATE:
+            return "after_due_date";
+        case PUBLISH:
+            return "after_published";
+        default:
+        case YES:
+            return "visible";
+    }
+}
+
 typedef enum {
     INVALID,        // sentinel to avoid invalid tokens
     TIMEOUT,        // testing flag
@@ -142,7 +161,6 @@ typedef enum {
     VALUE,          // gradescope results flag
     NAME,           // gradescope results flag
     GROUP,          // testing flag
-    POST_COPY,      // testing flag (not currently functional)
 } OptionIdentifier;
 
 typedef struct {
@@ -151,7 +169,6 @@ typedef struct {
     char* success_text;
     char* failure_text;
     char* name;
-    char* post_copy_files;
     long test_number;
 
     // Scan group name at first, tokenize it once found (might as well be long because sizeof(*) = sizeof(long)
@@ -176,7 +193,9 @@ int init_default_test_options(LoadedTestOptions* ops, char* test_dir_name) {
         fprintf(stderr,"Invalid pointer given to initialize default LoadedTestOptions.\n");
         return 1;
     }
-    ops->success_text = ops->failure_text = ops->name = ops->post_copy_files = NULL;
+    ops->success_text = strdup("Test passed.");
+    ops->failure_text = strdup("Test failed.");
+    ops->name = strdup("Default Test Name");
     ops->group.group_name = NULL;
 
     ops->test_dir_name = test_dir_name;
@@ -209,8 +228,6 @@ int init_default_test_options(LoadedTestOptions* ops, char* test_dir_name) {
         return 1;
     }
 
-
-
     ops->point_value = NO_PTS_ASSIGNED;
     ops->timeout = 20000;
     ops->time_high = LONG_MAX;
@@ -229,7 +246,6 @@ void free_test_options(LoadedTestOptions* ops) {
     free(ops->success_text);
     free(ops->failure_text);
     free(ops->name);
-    free(ops->post_copy_files);
 }
 
 typedef struct {
@@ -247,16 +263,20 @@ typedef struct {
     pthread_cond_t* tester_cond;
 
     TestThreadError err;
-    long err_info;
-    pid_t child_process_id;
     int thread_test_passed;
-    char* pass_fail_specific_info;
+    FILE* printable_stdout;
 } RunnerThreadPackage;
 
 typedef struct {
     char* group_name;
     long thread_count;
 } GroupNameInfo;
+
+void free_gni_strs(GroupNameInfo* gni, int len) {
+    for (int i = DEFAULT_GROUP_ID + 1; i < len; ++i) {
+        free(gni[i].group_name);
+    }
+}
 
 typedef struct {
     char* submission_dir;
@@ -598,10 +618,6 @@ void set_token_in_struct(LoadedTestOptions* ops, OptionIdentifier id, char* str)
             }
             ops->group.group_name = strdup(str);
             return;
-        case POST_COPY:
-            free(ops->post_copy_files);
-            ops->post_copy_files = strdup(str);
-            return;
         default:
             printf("Unrecognized processed token: %d\n", id);
     }
@@ -620,7 +636,6 @@ OptionIdentifier id_token(char* token) {
         {"value", VALUE},
         {"group", GROUP},
         {"name", NAME},
-        {"post_copy_files", POST_COPY}
     };
     const size_t count = sizeof(tokens) / sizeof(tokens[0]);
 
@@ -850,6 +865,11 @@ int compare_two_files(FILE* file_expected, FILE* file_actual, int strict) {
     return ret;
 }
 
+struct error_active {
+    char active;
+    const char* text;
+};
+
 void* runner_thread(void* args) {
     RunnerThreadPackage* pack = args;
     LoadedTestOptions* ops = pack->options;
@@ -956,20 +976,7 @@ void* runner_thread(void* args) {
         copy_directory("test_package/", env_working_directory);
     }
 
-    copy_directory("environment/", env_working_directory);
-
-    cat_path_into_buffer(pathbuf, pack->test_directory, "__temp/");
-    char* temp_dir = strdup(pathbuf);
-    if (mkdir(temp_dir, 0700) == -1) {
-        fprintf(stderr, "Could not make temp writing directory for test %s\n", pack->test_directory);
-        perror("");
-
-        free(temp_dir);
-        free(env_working_directory);
-
-        pthread_barrier_wait(pack->barrier);
-        return NULL;
-    }
+    copy_directory("environment/", env_working_directory)
 
     // note that this only copies THIS thread and not all the other ones running (thank god...)
     pid_t child_id = fork();
@@ -991,13 +998,13 @@ void* runner_thread(void* args) {
             close(stdin_fd);
         }
 
-        cat_path_into_buffer(pathbuf, temp_dir, "stdout");
+        cat_path_into_buffer(pathbuf, pack->test_directory, STUDENT_PROGRAM_STDOUT_NAME);
         int stdout_fd = open(pathbuf, O_CREAT | O_WRONLY, 0700);
 
         dup2(stdout_fd, STDOUT_FILENO);
         close(stdout_fd);
 
-        cat_path_into_buffer(pathbuf, temp_dir, "stderr");
+        cat_path_into_buffer(pathbuf, pack->test_directory, STUDENT_PROGRAM_STDERR_NAME);
         int stderr_fd = open(pathbuf, O_CREAT | O_WRONLY, 0700);
 
         dup2(stderr_fd, STDERR_FILENO);
@@ -1005,7 +1012,7 @@ void* runner_thread(void* args) {
 
         if (chdir(env_working_directory)) {
             fprintf(stderr, "Error changing to environment working directory for test '%s'", pack->test_directory);
-            // _exit in child process to avoid flushing dupped bufs
+            // _exit in child process to avoid flushing duped bufs
             _exit(1);
         }
 
@@ -1024,11 +1031,24 @@ void* runner_thread(void* args) {
     int status = 0;
     waitpid(child_id, &status, 0);
 
+#define TEST_ERR_EXITED 0
+#define TEST_ERR_EXITCODE 1
+#define TEST_TIMEOUT 2
+#define TEST_RUNTIME_OVER 3
+#define TEST_FILE_MISMATCH 4
+    static struct error_active errors[] = {
+        {0, "Program did not exit normally."},
+        {0, "Exit code did not match expected exit code"},
+        {0, "Program timed out."},
+        {0, "Program did not meet runtime expectation."},
+        {0, "Expected stdout/stderr does not match produced stdout/stderr."}
+    };
+
     if (WIFEXITED(status) == 0) {
         // most likely caused by a timeout, however if bash fails to catch the segfault then
         // maybe it could fail that way?
         pack->thread_test_passed = 0;
-        pack->pass_fail_specific_info = "Program did not exit normally.";
+        errors[TEST_ERR_EXITED].active = 1;
     }
 
     cat_path_into_buffer(pathbuf, pack->test_directory, "exit_code");
@@ -1041,7 +1061,7 @@ void* runner_thread(void* args) {
         }
         else if (exit_code != WEXITSTATUS(status)) {
             pack->thread_test_passed = 0;
-            pack->pass_fail_specific_info = "Exit code did not match expected exit code.";
+            errors[TEST_ERR_EXITCODE].active = 1;
         }
     }
 
@@ -1051,21 +1071,21 @@ void* runner_thread(void* args) {
     // -1 means that it exceeded this.
     if (monitoring_args.timeout == -1) {
         pack->thread_test_passed = 0;
-        pack->pass_fail_specific_info = "Program timed out.";
+        errors[TEST_TIMEOUT].active = 1;
     }
     else if (monitoring_args.time_high == -1) {
         pack->thread_test_passed = 0;
-        pack->pass_fail_specific_info = "Program did not meet runtime expectation.";
+        errors[TEST_RUNTIME_OVER].active = 1;
     }
 
     cat_path_into_buffer(pathbuf, pack->test_directory, "stderr");
     FILE* expected_stderr = fopen(pathbuf, "r");
-    cat_path_into_buffer(pathbuf, pack->test_directory, "__temp/stderr");
+    cat_path_into_buffer(pathbuf, pack->test_directory, STUDENT_PROGRAM_STDERR_NAME);
     FILE* real_stderr = fopen(pathbuf, "r");
 
     cat_path_into_buffer(pathbuf, pack->test_directory, "stdout");
     FILE* expected_stdout = fopen(pathbuf, "r");
-    cat_path_into_buffer(pathbuf, pack->test_directory, "__temp/stdout");
+    cat_path_into_buffer(pathbuf, pack->test_directory, STUDENT_PROGRAM_STDOUT_NAME);
     FILE* real_stdout = fopen(pathbuf, "r+"); // r+ because we are going to add to this later
 
     int stderr_comp = compare_two_files(expected_stderr, real_stderr, ops->strict);
@@ -1081,13 +1101,13 @@ void* runner_thread(void* args) {
         fprintf(real_stdout, "\n-----STDERR-----\n");
         copy_file_contents_to_another(real_stdout, real_stderr);
     }
-    if (real_stdout != NULL) fclose(real_stderr);
+    if (real_stderr != NULL) fclose(real_stderr);
 
     cat_path_into_buffer(pathbuf, pack->test_directory, "extra.sh");
     if (access(pathbuf, F_OK) == 0) {
         // we want to run this in environment/ but keep the main process here
         // put log in file in environment for us to pick up later
-        char extra_cmd_template[] = "cd '%s'; bash '%s' > __extra_stdout 2>&1";
+        char extra_cmd_template[] = "cd '%s'; bash '%s' > " TESTER_EXTRA_SH_STDOUT_ERR_NAME " 2>&1";
         long command_size = (long)strlen(env_working_directory) + sizeof(extra_cmd_template);
         char real_command_buf[command_size];
         snprintf(real_command_buf, command_size, extra_cmd_template, env_working_directory, pathbuf);
@@ -1096,7 +1116,7 @@ void* runner_thread(void* args) {
             pack->thread_test_passed = 0;
         }
 
-        cat_path_into_buffer(pathbuf, env_working_directory, "__extra_stdout");
+        cat_path_into_buffer(pathbuf, env_working_directory, TESTER_EXTRA_SH_STDOUT_ERR_NAME);
         FILE* script_log;
         if ((script_log = fopen(pathbuf, "r")) != NULL) {
             fprintf(real_stdout, "\n-----CUSTOM TESTS (extra.sh)-----\n");
@@ -1107,7 +1127,7 @@ void* runner_thread(void* args) {
 
     if (stderr_comp + stdout_comp != 0) {
         pack->thread_test_passed = 0;
-        pack->pass_fail_specific_info = "Expected stdout/stderr does not match produced stdout/stderr.";
+        errors[TEST_FILE_MISMATCH].active = 1;
 
         if (ops->display_diff) {
             if (expected_stdout != NULL && fseek(expected_stdout, 0L, SEEK_SET) == 0) {
@@ -1119,22 +1139,22 @@ void* runner_thread(void* args) {
                 copy_file_contents_to_another(real_stdout, expected_stderr);
             }
         }
+
+        fprintf(real_stdout, "\n-----GENERAL FEEDBACK-----\n");
+        for (int i = 0; i < sizeof(errors); ++i) {
+            fprintf(real_stdout, "%s\n", errors[i].text);
+        }
     }
 
     if (expected_stderr != NULL) fclose(expected_stderr);
     if (expected_stdout != NULL) fclose(expected_stdout);
+    pack->printable_stdout = real_stdout;
 
     if (remove_directory_recursive(env_working_directory)) {
         fprintf(stderr, "There was an error cleaning up a "
                         "finished instance of the environment directory for %s", pack->test_directory);
     }
 
-    if (remove_directory_recursive(temp_dir)) {
-        fprintf(stderr, "There was an error cleaning up a finished instance of "
-                        "the temp storage directory for %s", pack->test_directory);
-    }
-
-    free(temp_dir);
     free(env_working_directory);
 
     pthread_barrier_wait(pack->barrier);
@@ -1143,12 +1163,20 @@ void* runner_thread(void* args) {
 }
 
 void cleanup_runner_thread(RunnerThreadPackage* thread_package) {
-    // must free here from the main thread to avoid race condition
     if (thread_package->reaped == 1) return;
 
-
+    // must free here from the main thread to avoid race condition
     if (thread_package->options != NULL) free_test_options(thread_package->options);
     free(thread_package->options);
+    thread_package->options = NULL;
+    pthread_join(thread_package->tid, NULL);
+    thread_package->tid = 0;
+    thread_package->reaped = 1;
+}
+
+void cleanup_runner_thread_no_options(RunnerThreadPackage* thread_package) {
+    if (thread_package->reaped == 1) return;
+
     pthread_join(thread_package->tid, NULL);
     thread_package->tid = 0;
     thread_package->reaped = 1;
@@ -1161,21 +1189,225 @@ void free_char_doubleptr(char** ptr, int len) {
     }
 }
 
-void free_gni_strs(GroupNameInfo* gni, int len) {
-    for (int i = DEFAULT_GROUP_ID + 1; i < len; ++i) {
-        free(gni[i].group_name);
+void print_json_field_int(FILE* fp, char* identifier, int value) {
+    fprintf(fp, "\t\"%s\": %d\n", identifier, value);
+}
+
+void print_json_field_str(FILE* fp, char* identifier, char* value) {
+    fprintf(fp, "\t\"%s\": %s", identifier, value);
+}
+
+void print_json_field_file(FILE* json_fp, char* identifier, char* value_preceder, FILE* src_fp) {
+    fprintf(json_fp, "\"%s\": \"%s\\n", identifier, value_preceder);
+
+    unsigned char buf[DEFAULT_BUFFER_SIZE];
+    size_t nbytes;
+
+    while ((nbytes = fread(buf, 1, sizeof(buf), src_fp)) > 0) {
+        int last_safe_char = 0;
+
+        // essentially only write bytes when it's needed to preserve escape chars
+        // note that \n, \r, \b, etc. will get crushed down to their \uXXXX counterparts
+        // should still work
+        for (int char_pos = 0; char_pos < nbytes; char_pos++) {
+            switch (buf[char_pos]) {
+                // accounts for \r, \n, and any other trash students write to the term
+                // gcc only. sorry!
+                case 0 ... 31:
+                    fwrite(buf + last_safe_char, 1, char_pos - last_safe_char, json_fp);
+                    fprintf(json_fp, "\\u%04x", buf[char_pos]);
+                    last_safe_char = char_pos + 1;
+                    break;
+                case '"':
+                    fwrite(buf + last_safe_char, 1, char_pos - last_safe_char, json_fp);
+                    fprintf(json_fp, "\\\"");
+                    last_safe_char = char_pos + 1;
+                    break;
+                case '\\':
+                    fwrite(buf + last_safe_char, 1, char_pos - last_safe_char, json_fp);
+                    last_safe_char = char_pos + 1;
+                    fprintf(json_fp, "\\\\");
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        // write remaining non-replaced bytes
+        fwrite(buf + last_safe_char, 1, nbytes - last_safe_char, json_fp);
+    }
+
+    fprintf(json_fp, "\"\n");
+}
+
+void export_pretest_json(FILE* json_fp, int failed) {
+    fprintf(json_fp, "\t{\n");
+
+    print_json_field_int(json_fp, "score", 0);
+    print_json_field_str(json_fp, "status", failed == 1 ? "failed" : "passed");
+    print_json_field_str(json_fp, "name", "Run test setup (pretest.sh)");
+
+    FILE* pretest_output = fopen(TESTER_PRETEST_SH_STDOUT_ERR_NAME, "r");
+    print_json_field_file(json_fp, "output", failed ? "Test setup failed." : "Test setup passed.", pretest_output);
+
+    fprintf(json_fp, "\t}");
+
+    // pretest failed = no tests (tests aborted)
+    if (failed) {
+        fprintf(json_fp, "\n");
+    }
+    else {
+        fprintf(json_fp, ",\n");
     }
 }
 
-void print_results() {
+void export_single_test_json(FILE* json_fp, RunnerThreadPackage* thread_package) {
+    LoadedTestOptions* ops = thread_package->options;
+    fprintf(json_fp, "\t{\n");
+
+    char* output_header;
+    if (!thread_package->thread_test_passed) {
+        ops->point_value = 0;
+        output_header = ops->failure_text;
+    }
+    else {
+        output_header = ops->success_text;
+    }
+    print_json_field_int(json_fp, "score", ops->point_value);
+    // no max score (partial credit can be implemented here
+    // status is determined by point value already
+    print_json_field_str(json_fp, "name", ops->name);
+    // name format is default
+
+    // possible optimizationn: save test_number as a string instead
+    // this did not occur to me when designning this
+    //
+    // min bytes for a long
+    char strintbuf[24];
+    snprintf(strintbuf, sizeof(strintbuf), "%ld", ops->test_number);
+    print_json_field_str(json_fp, "number", strintbuf);
+
+    // diff options already resolved
+    fseek(thread_package->printable_stdout, 0L, SEEK_SET);
+    print_json_field_file(json_fp, "output", output_header, thread_package->printable_stdout);
+
+    // we done with it now boys
+    fclose(thread_package->printable_stdout);
+
+    // format is default
+    // no tags
+    print_json_field_str(json_fp, "visibility", visibility_to_str(ops->visible));
+    // no extra data
+
+    fprintf(json_fp, "\t}");
+
+}
+
+// Pass -1 into num_tests to signal that pretest.sh failed.
+void export_results_json(char* results_dir, RunnerThreadPackage* thread_packs, int num_tests) {
     printf("PRINT RESULTS TBD");
+
+    char pathbuf[PATH_MAX];
+    cat_path_into_buffer(pathbuf, results_dir, "results.json");
+
+    FILE* json_fp;
+    if ((json_fp = fopen(pathbuf, "w")) == NULL) {
+        perror("Could not open results.json.");
+        return;
+    }
+
+    // fix missing values
+    int missing_test_values[num_tests];
+
+    int point_sum = 0;
+    int test_values_len = 0;
+    for (int i = 0; i < num_tests; ++i) {
+        if (thread_packs[i].options == NULL) continue;
+
+        if (thread_packs[i].options->point_value != NO_PTS_ASSIGNED) {
+            point_sum += thread_packs[i].options->point_value;
+        }
+        else {
+            missing_test_values[test_values_len] = i;
+            test_values_len++;
+        }
+    }
+
+    int remaining_pts = 100 - point_sum;
+    for (int i = 0; i < test_values_len; ++i) {
+        if (thread_packs[i].options == NULL) continue;
+
+        int new_pt_val;
+        if (remaining_pts > 0) {
+            // ceiling division to avoid 0-weighted tests if possible
+            new_pt_val = (remaining_pts + test_values_len - 1) / test_values_len;
+        }
+        else {
+            new_pt_val = 10;
+        }
+        thread_packs[missing_test_values[i]].options->point_value = new_pt_val;
+    }
+
+    fprintf(json_fp, "{\n");
+
+    // follow along with autograder specs output format!
+    //
+    // score will be calculated via individual tests
+    // execution time at a later point?
+    // no holistic output needed
+    // output format is default, not needed
+    // test output format is text, not needed
+    // test name format is text, not needed
+    // visibility is controlled by individual tests
+    // stdout visibility is controlled by galapagrader
+    // no extra data needed
+
+    // open tests list
+    fprintf(json_fp, "\"tests\":\n\t[");
+
+    // will take care of comma
+    export_pretest_json(json_fp, num_tests == -1);
+
+    for (int i = 0; i < num_tests; i++) {
+        if (thread_packs[i].options == NULL) continue;
+
+        // will NOT take care of comma\n, because it doesn't know if it's the last test in the chain or not
+        export_single_test_json(json_fp, &thread_packs[i]);
+        if (i != num_tests - 1) fprintf(json_fp, ",\n");
+    }
+
+    // close tests list
+    fprintf(json_fp, "\t]\n");
+
+    // no leaderboard (what even is that anyway? some corny ahh feature lolol)
+    fprintf(json_fp, "}\n");
+    fclose(json_fp);
+}
+
+void export_results_system_error(char* results_dir, char* details) {
+    FILE* json_fp;
+
+    char pathbuf[PATH_MAX];
+    cat_path_into_buffer(pathbuf, results_dir, "results.json");
+
+    if ((json_fp = fopen(pathbuf, "w")) == NULL) {
+        perror("Could not open results.json.");
+        return;
+    }
+    fprintf(json_fp, "{\n");
+
+    fprintf(json_fp, "\"output\": The autograder has failed. Failure information: '%s'\n", details);
+    fprintf(json_fp, "}\n");
+
 }
 
 int main(int argc, char** argv) {
     ProgramOptions* ops = parse_cmd_line_args(argc, argv);
 
     if (chdir(ops->tests_dir)) {
-        perror("Could not change to work in testing directory.");
+        char* info = "Could not change to work in testing directory.";
+        perror(info);
+        export_results_system_error(ops->result_dir, info);
         return 1;
     }
 
@@ -1199,6 +1431,7 @@ int main(int argc, char** argv) {
 
     if ((target_test_directories = get_test_directories(ops->tests_dir, &test_dir_info)) == NULL) {
         exit_status = 1;
+        export_results_system_error(ops->result_dir, "Internal error when attempting to scan for tests.");
         goto main_cleanup;
     }
 
@@ -1208,7 +1441,9 @@ int main(int argc, char** argv) {
 
     if (!test_dir_info.environment_exists) {
         if (mkdir("environment", 0700) == -1) {
-            perror("Could not make environment directory");
+            char* info = "Could not make environment directory";
+            perror(info);
+            export_results_system_error(ops->result_dir, info);
             exit_status = 1;
             goto main_cleanup;
         }
@@ -1219,14 +1454,16 @@ int main(int argc, char** argv) {
     // --- run pretest
 
     if (test_dir_info.pretest_exists) {
-        BashScriptRunStatus script_status = run_bash_script("./pretest.sh");
+        BashScriptRunStatus script_status = run_bash_script("./pretest.sh > " TESTER_PRETEST_SH_STDOUT_ERR_NAME " 2>&1");
         if (script_status == SH_RUN_FAILURE) {
             exit_status = 29;
+            export_results_system_error(ops->result_dir, "Internal error attempting to run 'pretest.sh'.");
             goto main_cleanup;
         }
         if (script_status != SH_OK) {
             exit_status = 1;
-            print_results();
+            // here it is the student's fault most likely so we need better json output
+            export_results_json(ops->result_dir, NULL, -1);
             goto main_cleanup;
         }
     }
@@ -1239,21 +1476,27 @@ int main(int argc, char** argv) {
     pthread_mutex_t mutex;
     pthread_cond_t cond;
 
-                                               // all runner threads           + main thread
+    // all runner threads           + main thread
     if (pthread_barrier_init(&bar, NULL, num_tests + 1)) {
-        perror("Error initializing thread barrier");
+        char* info = "Internal error initializing thread barrier";
+        perror(info);
+        export_results_system_error(ops->result_dir, info);
         exit_status = 1;
         goto main_cleanup;
     }
 
     if (pthread_mutex_init(&mutex, NULL)) {
-        perror("Error initializing thread mutex");
+        char* info = "Internal error initializing thread mutex";
+        perror(info);
+        export_results_system_error(ops->result_dir, info);
         exit_status = 1;
         goto main_cleanup;
     }
 
     if (pthread_cond_init(&cond, NULL)) {
-        perror("Error initializing thread condition");
+        char* info = "Internal error initializing thread condition";
+        perror(info);
+        export_results_system_error(ops->result_dir, info);
         exit_status = 1;
         goto main_cleanup;
     }
@@ -1270,7 +1513,6 @@ int main(int argc, char** argv) {
         threads[i].target_running_group = &working_group;
         threads[i].envs_parent_directory = ops->env_dir;
         threads[i].thread_test_passed = 1;
-        threads[i].pass_fail_specific_info = "";
         // calloc b/c there may be an early return that causes the main thread to try to free garbage ptrs
         // options is initted here because the main thread must free it post-thread. it must persist past the end of
         // a thread's life for error handling (and I'd prefer to malloc/dealloc in the same level if possible)
@@ -1369,7 +1611,17 @@ int main(int argc, char** argv) {
 
     for (int i = 0; i < num_tests; ++i) {
         // this accounts for already cleaned up threads
-        cleanup_runner_thread(&threads[i]);
+        // we will need those options for exporting!
+        cleanup_runner_thread_no_options(&threads[i]);
+    }
+
+    export_results_json(ops->result_dir, threads, num_tests);
+
+    for (int i = 0; i < num_tests; ++i) {
+        if (threads[i].options != NULL) {
+            free_test_options(threads[i].options);
+            free(threads[i].options);
+        }
     }
 
     // yes gotos are bad, but they are okay for cleanup stuff like this from what i've read

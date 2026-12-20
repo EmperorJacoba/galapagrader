@@ -1,7 +1,7 @@
 #pragma once
 #include <pthread.h>
 
-#define JUNCTION_BUFFER_SIZE 8192
+#define DEFAULT_BUFFER_SIZE 8192
 
 typedef struct {
     int incoming_fd;
