@@ -32,7 +32,11 @@
 #define TESTER_EXTRA_SH_STDOUT_ERR_NAME "__tester_extra_std"
 #define TESTER_PRETEST_SH_STDOUT_ERR_NAME "__pretest_sh_std"
 
+#define TEST_PACKAGE "package/"
+
 int local_runthrough = 0;
+
+static struct passwd* student_user;
 
 typedef enum {
     SH_RUN_FAILURE = -1,
@@ -283,7 +287,6 @@ typedef struct {
     char* result_dir;
     char* tests_dir;
     char* env_dir;
-    char display_results;
 } ProgramOptions;
 
 void free_program_options(ProgramOptions* prog) {
@@ -303,7 +306,6 @@ ProgramOptions* init_default_program_options() {
     prog->result_dir = strdup("/autograder/results/");
     prog->env_dir = strdup("/galapagrader/environments/");
     prog->tests_dir = strdup(".");
-    prog->display_results = 0;
 
     return prog;
 }
@@ -316,10 +318,15 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
         {"environment-dir", required_argument, NULL, 'e'},
         {"display-results", no_argument, NULL, 'd'},
         {"help", no_argument, NULL, 'h'},
+        {"version", no_argument, NULL, 'v'},
         {0,0,0,0}
     };
 
     ProgramOptions* prog = init_default_program_options();
+    if (prog == NULL) {
+        perror("malloc (parsing cmd line)");
+        return NULL;
+    }
 
     while (1) {
         int option_index;
@@ -336,6 +343,10 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
             optlen = strlen(optarg);
             // +1 for nullterm and +1 if a '/' is needed in directory
             buf = malloc(sizeof(char) * (optlen + 2));
+            if (buf == NULL) {
+                perror("malloc (getting option buffer)");
+                return NULL;
+            }
             strcpy(buf, optarg);
         }
 
@@ -362,13 +373,9 @@ ProgramOptions* parse_cmd_line_args(int argc, char** argv) {
                 free(prog->env_dir);
                 prog->env_dir = buf;
                 break;
-            case 'd':
-                prog->display_results = 1;
-                break;
             case 'h':
                 printf("%s [-s|--submission-dir </your/student/code/directory>] "
                        "[-o|--result-dir </your/results/directory>] "
-                       "[-d|--display-results] "
                        "[-t|--tests-dir] "
                        "[-e|--environment-dir] "
                        "[-h|--help] "
@@ -463,6 +470,7 @@ int check_for_test_directory(char* dir_name, WorkingDirectoryData* dir_data) {
             if (new_test_dirs == NULL) {
                 perror("realloc");
                 free(dir_data->found_test_directories);
+                dir_data->found_test_directories = NULL;
                 return 1;
             }
             dir_data->found_test_directories = new_test_dirs;
@@ -557,8 +565,10 @@ void set_token_in_struct(LoadedTestOptions* ops, OptionIdentifier id, char* str)
             }
             return;
         case TIME_HIGH:
-            if ((ops->time_high = atoi(str)) == 0) {
-                printf("Bad time_expectation_high given: '%s\n'", str);
+            char* end = NULL;
+
+            if ((ops->time_high = strtol(str, &end, 10)) == 0 || str == end) {
+                printf("Bad time_expectation_high given: '%s'\n", str);
                 ops->time_high = LONG_MAX;
             }
             return;
@@ -897,20 +907,13 @@ void* runner_thread(void* args) {
     if (command_len == -1) {
         fprintf(stderr, "Problem parsing command in test directory '%s'", pack->test_directory);
         pack->err = NO_COMMAND;
-        free(command_file);
+        fclose(command_file);
         free(command_txt);
         pthread_barrier_wait(pack->barrier);
         return NULL;
     }
 
     fclose(command_file);
-
-    if (ops == NULL) {
-        perror("malloc");
-        pack->err = SYSTEM_ERROR;
-        pthread_barrier_wait(pack->barrier);
-        return NULL;
-    }
 
     if (init_default_test_options(pack->options, pack->test_directory) == 1) {
         pack->err = BAD_TEST_DIR_NAME;
@@ -959,10 +962,7 @@ void* runner_thread(void* args) {
         return NULL;
     }
 
-    // needs to give rwx rights to student to run code later
-    // note: does not have to be freed. yippee!!
-    struct passwd* user = getpwnam("student");
-    if (chown(env_working_directory, user->pw_uid, -1) == -1) {
+    if (!local_runthrough && chown(env_working_directory, student_user->pw_uid, -1) == -1) {
         fprintf(stderr, "Could not give access rights to the student for environment directory %s", env_working_directory);
         perror("");
         free(env_working_directory);
@@ -970,14 +970,22 @@ void* runner_thread(void* args) {
         return NULL;
     }
 
+    copy_directory("environment/", env_working_directory);
+
     // if user provided a test package, copy all the files now
-    cat_path_into_buffer(pathbuf, pack->test_directory, "test_package/");
+    cat_path_into_buffer(pathbuf, pack->test_directory, TEST_PACKAGE);
     if (access(pathbuf, F_OK) == 0) {
-        copy_directory("test_package/", env_working_directory);
+        copy_directory(pathbuf, env_working_directory);
     }
 
-    copy_directory("environment/", env_working_directory)
-
+    // must give student ownership of files so that they may interact with/run them
+    if (!local_runthrough) {
+        char command_template[] = "cd %s; chown student *";
+        int command_size = sizeof(command_template) + strlen(env_working_directory);
+        char command_real[command_size];
+        snprintf(command_real, command_size, command_template, env_working_directory);
+        system(command_real);
+    }
     // note that this only copies THIS thread and not all the other ones running (thank god...)
     pid_t child_id = fork();
 
@@ -1036,7 +1044,7 @@ void* runner_thread(void* args) {
 #define TEST_TIMEOUT 2
 #define TEST_RUNTIME_OVER 3
 #define TEST_FILE_MISMATCH 4
-    static struct error_active errors[] = {
+    struct error_active errors[] = {
         {0, "Program did not exit normally."},
         {0, "Exit code did not match expected exit code"},
         {0, "Program timed out."},
@@ -1052,17 +1060,19 @@ void* runner_thread(void* args) {
     }
 
     cat_path_into_buffer(pathbuf, pack->test_directory, "exit_code");
-    if (access(pathbuf, F_OK) == 0) {
+    if (errors[TEST_ERR_EXITED].active == 0 && access(pathbuf, F_OK) == 0) {
         FILE* exit_file = fopen(pathbuf, "r");
 
         int exit_code;
         if (fscanf(exit_file, "%d", &exit_code) != 1) {
-            fprintf(stderr, "Invalid exit code read. Ignoring exit code check for test %s", pack->test_directory);
+            fprintf(stderr, "Invalid exit code read. Setting exit code check for test %s to match 0.", pack->test_directory);
+            exit_code = 0;
         }
         else if (exit_code != WEXITSTATUS(status)) {
             pack->thread_test_passed = 0;
             errors[TEST_ERR_EXITCODE].active = 1;
         }
+        fclose(exit_file);
     }
 
     pthread_cancel(monitor_tid);
@@ -1140,9 +1150,18 @@ void* runner_thread(void* args) {
             }
         }
 
+        if (ops->display_stdout) {
+            cat_path_into_buffer(pathbuf, pack->test_directory, STUDENT_PROGRAM_STDOUT_NAME);
+
+            fclose(real_stdout);
+            real_stdout = fopen(pathbuf, "w"); // w this time so that the student can't see their results, but can still see feedback
+        }
+
         fprintf(real_stdout, "\n-----GENERAL FEEDBACK-----\n");
-        for (int i = 0; i < sizeof(errors); ++i) {
-            fprintf(real_stdout, "%s\n", errors[i].text);
+        for (int i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+            if (errors[i].active) {
+                fprintf(real_stdout, "%s\n", errors[i].text);
+            }
         }
     }
 
@@ -1189,16 +1208,27 @@ void free_char_doubleptr(char** ptr, int len) {
     }
 }
 
-void print_json_field_int(FILE* fp, char* identifier, int value) {
-    fprintf(fp, "\t\"%s\": %d\n", identifier, value);
+void print_json_field_int(FILE* fp, char* identifier, int value, int comma) {
+    fprintf(fp, "\t\t\"%s\": %d%s\n", identifier, value, comma ? "," : "");
 }
 
-void print_json_field_str(FILE* fp, char* identifier, char* value) {
-    fprintf(fp, "\t\"%s\": %s", identifier, value);
+void print_json_field_str(FILE* fp, char* identifier, char* value, int comma) {
+    size_t old_value_len = strlen(value);
+    char quotesless_value[old_value_len];
+    int nv_pos = 0;
+    int i = 0;
+    for (i = 0; i < old_value_len; ++i) {
+        if (value[i] != '\"') {
+            quotesless_value[nv_pos] = value[i];
+            nv_pos++;
+        }
+    }
+    quotesless_value[nv_pos] = '\0';
+    fprintf(fp, "\t\t\"%s\": \"%s\"%s\n", identifier, quotesless_value, comma ? "," : "");
 }
 
-void print_json_field_file(FILE* json_fp, char* identifier, char* value_preceder, FILE* src_fp) {
-    fprintf(json_fp, "\"%s\": \"%s\\n", identifier, value_preceder);
+void print_json_field_file(FILE* json_fp, char* identifier, char* value_preceder, FILE* src_fp, int comma) {
+    fprintf(json_fp, "\t\t\"%s\": \"%s\\n", identifier, value_preceder);
 
     unsigned char buf[DEFAULT_BUFFER_SIZE];
     size_t nbytes;
@@ -1237,18 +1267,18 @@ void print_json_field_file(FILE* json_fp, char* identifier, char* value_preceder
         fwrite(buf + last_safe_char, 1, nbytes - last_safe_char, json_fp);
     }
 
-    fprintf(json_fp, "\"\n");
+    fprintf(json_fp, "\"%s\n", comma ? "," : "");
 }
 
 void export_pretest_json(FILE* json_fp, int failed) {
     fprintf(json_fp, "\t{\n");
 
-    print_json_field_int(json_fp, "score", 0);
-    print_json_field_str(json_fp, "status", failed == 1 ? "failed" : "passed");
-    print_json_field_str(json_fp, "name", "Run test setup (pretest.sh)");
+    print_json_field_int(json_fp, "score", 0, 1);
+    print_json_field_str(json_fp, "status", failed == 1 ? "failed" : "passed", 1);
+    print_json_field_str(json_fp, "name", "Run test setup (pretest.sh)", 1);
 
     FILE* pretest_output = fopen(TESTER_PRETEST_SH_STDOUT_ERR_NAME, "r");
-    print_json_field_file(json_fp, "output", failed ? "Test setup failed." : "Test setup passed.", pretest_output);
+    print_json_field_file(json_fp, "output", failed ? "Test setup failed." : "Test setup passed.", pretest_output , 0);
 
     fprintf(json_fp, "\t}");
 
@@ -1265,6 +1295,8 @@ void export_single_test_json(FILE* json_fp, RunnerThreadPackage* thread_package)
     LoadedTestOptions* ops = thread_package->options;
     fprintf(json_fp, "\t{\n");
 
+    print_json_field_int(json_fp, "max_score", ops->point_value, 1);
+
     char* output_header;
     if (!thread_package->thread_test_passed) {
         ops->point_value = 0;
@@ -1273,10 +1305,10 @@ void export_single_test_json(FILE* json_fp, RunnerThreadPackage* thread_package)
     else {
         output_header = ops->success_text;
     }
-    print_json_field_int(json_fp, "score", ops->point_value);
+    print_json_field_int(json_fp, "score", ops->point_value, 1);
     // no max score (partial credit can be implemented here
     // status is determined by point value already
-    print_json_field_str(json_fp, "name", ops->name);
+    print_json_field_str(json_fp, "name", ops->name, 1);
     // name format is default
 
     // possible optimizationn: save test_number as a string instead
@@ -1285,36 +1317,25 @@ void export_single_test_json(FILE* json_fp, RunnerThreadPackage* thread_package)
     // min bytes for a long
     char strintbuf[24];
     snprintf(strintbuf, sizeof(strintbuf), "%ld", ops->test_number);
-    print_json_field_str(json_fp, "number", strintbuf);
+    print_json_field_str(json_fp, "number", strintbuf, 1);
 
     // diff options already resolved
     fseek(thread_package->printable_stdout, 0L, SEEK_SET);
-    print_json_field_file(json_fp, "output", output_header, thread_package->printable_stdout);
+    print_json_field_file(json_fp, "output", output_header, thread_package->printable_stdout, 1);
 
     // we done with it now boys
     fclose(thread_package->printable_stdout);
 
     // format is default
     // no tags
-    print_json_field_str(json_fp, "visibility", visibility_to_str(ops->visible));
+    print_json_field_str(json_fp, "visibility", visibility_to_str(ops->visible), 0);
     // no extra data
 
     fprintf(json_fp, "\t}");
 
 }
 
-// Pass -1 into num_tests to signal that pretest.sh failed.
-void export_results_json(char* results_dir, RunnerThreadPackage* thread_packs, int num_tests) {
-    printf("PRINT RESULTS TBD");
-
-    char pathbuf[PATH_MAX];
-    cat_path_into_buffer(pathbuf, results_dir, "results.json");
-
-    FILE* json_fp;
-    if ((json_fp = fopen(pathbuf, "w")) == NULL) {
-        perror("Could not open results.json.");
-        return;
-    }
+void correct_thread_pts(RunnerThreadPackage* thread_packs, int num_tests) {
 
     // fix missing values
     int missing_test_values[num_tests];
@@ -1334,19 +1355,36 @@ void export_results_json(char* results_dir, RunnerThreadPackage* thread_packs, i
     }
 
     int remaining_pts = 100 - point_sum;
+    int division = remaining_pts / test_values_len - 1;
     for (int i = 0; i < test_values_len; ++i) {
-        if (thread_packs[i].options == NULL) continue;
-
         int new_pt_val;
         if (remaining_pts > 0) {
             // ceiling division to avoid 0-weighted tests if possible
-            new_pt_val = (remaining_pts + test_values_len - 1) / test_values_len;
+            new_pt_val = division;
+            remaining_pts -= division;
+            if (remaining_pts < division) {
+                new_pt_val += remaining_pts;
+            }
         }
         else {
             new_pt_val = 10;
         }
         thread_packs[missing_test_values[i]].options->point_value = new_pt_val;
     }
+}
+
+// Pass -1 into num_tests to signal that pretest.sh failed.
+void export_results_json(char* results_dir, RunnerThreadPackage* thread_packs, int num_tests, char pretest_ran) {
+    char pathbuf[PATH_MAX];
+    cat_path_into_buffer(pathbuf, results_dir, "results.json");
+
+    FILE* json_fp;
+    if ((json_fp = fopen(pathbuf, "w")) == NULL) {
+        perror("Could not open results.json.");
+        return;
+    }
+
+    if (num_tests >= 0) correct_thread_pts(thread_packs, num_tests);
 
     fprintf(json_fp, "{\n");
 
@@ -1363,17 +1401,20 @@ void export_results_json(char* results_dir, RunnerThreadPackage* thread_packs, i
     // no extra data needed
 
     // open tests list
-    fprintf(json_fp, "\"tests\":\n\t[");
+    fprintf(json_fp, "\t\"tests\":\n\t[\n");
 
-    // will take care of comma
-    export_pretest_json(json_fp, num_tests == -1);
+    if (pretest_ran) {
+        // will take care of comma
+        export_pretest_json(json_fp, num_tests == -1);
+    }
 
     for (int i = 0; i < num_tests; i++) {
         if (thread_packs[i].options == NULL) continue;
 
         // will NOT take care of comma\n, because it doesn't know if it's the last test in the chain or not
         export_single_test_json(json_fp, &thread_packs[i]);
-        if (i != num_tests - 1) fprintf(json_fp, ",\n");
+        if (i != num_tests - 1) fprintf(json_fp, ",");
+        fprintf(json_fp, "\n");
     }
 
     // close tests list
@@ -1402,7 +1443,15 @@ void export_results_system_error(char* results_dir, char* details) {
 }
 
 int main(int argc, char** argv) {
+    // not thread-safe so just do it here and have a global variable for simplicity
+    student_user = getpwnam("student");
+    if (student_user == NULL) {
+        fprintf(stderr, "WARNING: The user 'student' does not exist. If you are running this program default (no arguments), this program will crash.\n");
+    }
     ProgramOptions* ops = parse_cmd_line_args(argc, argv);
+    if (ops == NULL) {
+        exit(1);
+    }
 
     if (chdir(ops->tests_dir)) {
         char* info = "Could not change to work in testing directory.";
@@ -1453,6 +1502,7 @@ int main(int argc, char** argv) {
 
     // --- run pretest
 
+    char pretest_ran = 0;
     if (test_dir_info.pretest_exists) {
         BashScriptRunStatus script_status = run_bash_script("./pretest.sh > " TESTER_PRETEST_SH_STDOUT_ERR_NAME " 2>&1");
         if (script_status == SH_RUN_FAILURE) {
@@ -1463,14 +1513,22 @@ int main(int argc, char** argv) {
         if (script_status != SH_OK) {
             exit_status = 1;
             // here it is the student's fault most likely so we need better json output
-            export_results_json(ops->result_dir, NULL, -1);
+            export_results_json(ops->result_dir, NULL, -1, 1);
             goto main_cleanup;
         }
+        pretest_ran = 1;
     }
 
     // --- set up testing threads
 
     threads = malloc(sizeof(RunnerThreadPackage) * num_tests);
+    if (threads == NULL) {
+        char* info = "Internal error mallocing for thread packages";
+        perror(info);
+        export_results_system_error(ops->result_dir, info);
+        exit_status = 1;
+        goto main_cleanup;
+    }
 
     pthread_barrier_t bar;
     pthread_mutex_t mutex;
@@ -1529,6 +1587,13 @@ int main(int argc, char** argv) {
     // the tradeoff of memory for CPU here b/c GroupNameInfo is literally two fields
     // + 1 is for the default group in case every test is given an explicit group
     thread_test_groups = malloc(sizeof(GroupNameInfo) * (num_tests + 1));
+    if (thread_test_groups == NULL) {
+        char* info = "Internal error mallocing for thread grouping";
+        perror(info);
+        export_results_system_error(ops->result_dir, info);
+        exit_status = 1;
+        goto main_cleanup;
+    }
     thread_test_groups[DEFAULT_GROUP_ID].thread_count = 0;
 
     // just some random crap here that no one will ever put in a text file
@@ -1615,7 +1680,7 @@ int main(int argc, char** argv) {
         cleanup_runner_thread_no_options(&threads[i]);
     }
 
-    export_results_json(ops->result_dir, threads, num_tests);
+    export_results_json(ops->result_dir, threads, num_tests, pretest_ran);
 
     for (int i = 0; i < num_tests; ++i) {
         if (threads[i].options != NULL) {
